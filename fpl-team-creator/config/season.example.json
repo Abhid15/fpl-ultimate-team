@@ -1,0 +1,16 @@
+{
+  "$schema": "Season overrides — merged on top of live FPL bootstrap-static data.",
+  "season_label": null,
+  "hit_cost": 4,
+  "transfer_hurdle": 1.5,
+  "defcon": {
+    "enabled": true,
+    "threshold_def": 10,
+    "threshold_mid_fwd": 12
+  },
+  "optimizer": {
+    "regression_tau_minutes": 450
+  },
+  "api_football_season": null,
+  "notes": "Leave null fields unset to use values from the FPL API when you run refresh/recommend."
+}

@@ -5,7 +5,8 @@ from fpl_team_creator.model import gw1_xpts, score_players
 from fpl_team_creator.optimize import optimize
 from fpl_team_creator.overlay import apply_api_football_injuries
 from fpl_team_creator.parse import match_players, resolve_selling, squad_from_picks
-from fpl_team_creator.rules import H1_CHIP_LAST_GW, POSITIONS, pounds
+from fpl_team_creator.rules import POSITIONS, pounds
+from fpl_team_creator.season_config import get_config
 from fpl_team_creator.report_context import build_fixture_ticker
 from fpl_team_creator.schema import PlayerView, RecommendRequest, Recommendation, SquadState
 
@@ -56,10 +57,9 @@ def recommend(req: RecommendRequest, client: FplClient | None = None) -> tuple[R
             notes.append("Unmatched names: " + "; ".join(unmatched))
         if req.mode != "fresh" and len(current) != 15 and unmatched:
             notes.append("Need 15 matched players for transfer modes. Confirm names/team codes.")
-        if gw <= H1_CHIP_LAST_GW:
-            notes.append("First-half chips expire after GW19 (2 Jan 2027). Unused chips do not roll.")
-        else:
-            notes.append("Second-half chip set (GW20–38).")
+        chip_note = get_config().chip_expiry_note(gw)
+        if chip_note:
+            notes.append(chip_note)
 
     rec = optimize(
         catalog=catalog,

@@ -1,6 +1,6 @@
-# FPL 2026/27 strategy heuristics
+# FPL strategy heuristics
 
-Apply after the optimizer returns a legal squad. Do not override hard constraints.
+Apply after the optimizer returns a legal squad. Do not override hard constraints. Chip windows come from `python -m fpl_team_creator config`, not hardcoded GW numbers.
 
 ## Structure
 
@@ -15,7 +15,7 @@ Apply after the optimizer returns a legal squad. Do not override hard constraint
 - **balanced**: raw xPts (default).
 - **differential**: slight boost to players under ~20% ownership. Keep 2–4 differentials, not a whole unique 15.
 
-## Chips (first half expires GW19, 2 Jan 2027)
+## Chips (first half expires at `chip_half_last_gw` from config)
 
 - **Bench Boost**: do not burn on a random midweek GW unless all 15 have minutes. Prefer post-Wildcard or a Double GW.
 - **Wildcard**: GW4–6 is the usual first-half window once minutes/set pieces stabilize. Use earlier only if the squad is structurally broken (injuries, 3+ blanks).

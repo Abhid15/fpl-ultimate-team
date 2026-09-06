@@ -6,6 +6,7 @@ from pathlib import Path
 import httpx
 
 from fpl_team_creator.schema import PlayerView
+from fpl_team_creator.season_config import get_config
 
 CACHE_DIR = Path(__file__).resolve().parents[2] / "data" / "cache"
 
@@ -28,7 +29,10 @@ def apply_api_football_injuries(players: list[PlayerView]) -> list[str]:
             notes.append("API-Football injuries loaded from cache.")
     if payload is None:
         headers = {"x-apisports-key": key}
-        season = os.environ.get("API_FOOTBALL_SEASON", "2026")
+        cfg = get_config()
+        season = os.environ.get("API_FOOTBALL_SEASON") or str(cfg.api_football_season or "")
+        if not season:
+            season = "2024"
         url = "https://v3.football.api-sports.io/injuries"
         with httpx.Client(timeout=30.0) as client:
             response = client.get(

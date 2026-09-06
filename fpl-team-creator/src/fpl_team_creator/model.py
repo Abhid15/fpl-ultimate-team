@@ -3,15 +3,20 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 
-from fpl_team_creator.rules import CS_POINTS, GOAL_POINTS
 from fpl_team_creator.schema import PlayerView, Profile
+from fpl_team_creator.season_config import get_config
 
-# Minutes-weight for regressing per-90 rates toward position priors (GW1–8 noise).
+# Minutes-weight for regressing per-90 rates toward position priors (early-season noise).
 REGRESSION_TAU = 450.0
 PRIOR_XG90 = {1: 0.0, 2: 0.03, 3: 0.12, 4: 0.28}
 PRIOR_XA90 = {1: 0.0, 2: 0.04, 3: 0.10, 4: 0.08}
 PRIOR_XGC90 = {1: 1.35, 2: 1.35, 3: 0.55, 4: 0.35}
 PRIOR_DEFCON90 = {1: 0.0, 2: 4.5, 3: 3.0, 4: 2.0}
+
+
+def sync_model_from_config(cfg) -> None:
+    global REGRESSION_TAU
+    REGRESSION_TAU = cfg.regression_tau_minutes
 
 
 def p_start(player: PlayerView) -> float:
@@ -151,6 +156,9 @@ def expected_points_for_fixture(
     opp_id = fixture.get("team_a") if home else fixture.get("team_h")
     opp_team = teams.get(opp_id or -1)
     pos = player.element_type
+    cfg = get_config()
+    goal_pts_map = cfg.goal_points
+    cs_pts_map = cfg.cs_points
 
     xg90 = _rate90(player, "xg90", "xg", PRIOR_XG90[pos])
     xa90 = _rate90(player, "xa90", "xa", PRIOR_XA90[pos])
@@ -162,17 +170,17 @@ def expected_points_for_fixture(
     cs_mult = _fixture_cs_mult(player_team, opp_team, home)
 
     minutes_pts = 1.7 * p_play
-    goal_pts = xg90 * p_play * GOAL_POINTS[pos] * att_mult
+    goal_pts = xg90 * p_play * goal_pts_map[pos] * att_mult
     assist_pts = xa90 * p_play * 3.0 * att_mult
     cs_p = max(0.05, min(0.55, 0.42 * cs_mult - 0.10 * xgc90))
-    cs_pts = cs_p * p_play * CS_POINTS[pos]
+    cs_pts = cs_p * p_play * cs_pts_map[pos]
     concede_pts = 0.0
     if pos in (1, 2):
         concede_pts = -0.5 * xgc90 * p_play
-    def_thresh = 10.0 if pos == 2 else 12.0
     defcon_pts = 0.0
-    if pos != 1:
-        defcon_pts = 2.0 * _p_defcon(defcon90, p_play, def_thresh)
+    if cfg.defcon_enabled and pos != 1 and pos in cfg.defcon_threshold:
+        def_thresh = cfg.defcon_threshold[pos]
+        defcon_pts = cfg.defcon_points.get(pos, 2) * _p_defcon(defcon90, p_play, def_thresh)
     save_pts = 0.0
     if pos == 1:
         save_pts = saves90 / 3.0 * p_play

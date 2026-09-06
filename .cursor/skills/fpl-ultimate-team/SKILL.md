@@ -1,7 +1,7 @@
 ---
 name: fpl-ultimate-team
 description: >-
-  Builds and improves Fantasy Premier League (FPL) 2026/27 squads from a screenshot,
+  Builds and improves Fantasy Premier League (FPL) squads from a screenshot,
   pasted names, budget, chips, or Team ID. Recommends transfers, XI, captain, bench
   order, and chip play using the official FPL API optimizer. Use when the user
   mentions FPL, Fantasy Premier League, wildcard, free hit, bench boost, triple
@@ -10,20 +10,25 @@ description: >-
 
 # FPL Ultimate Team
 
-Personal 2026/27 FPL helper. Public FPL JSON only — do not log into the user's FPL account.
+Personal FPL helper. Public FPL JSON only — do not log into the user's FPL account.
 
 **Setup and usage for humans:** see [README.md](README.md).
 
-Read [references/rules-2026-27.md](references/rules-2026-27.md), [references/apis.md](references/apis.md), and [references/strategy.md](references/strategy.md) before recommending.
+Season rules load from the **live FPL API** at startup. Run `python -m fpl_team_creator config` to inspect. Override via `config/season.json` or `--config` when needed.
+
+Read [references/rules.md](references/rules.md), [references/apis.md](references/apis.md), and [references/strategy.md](references/strategy.md) before recommending.
 
 ## Workflow
 
-1. **Refresh data** if cache may be stale (6h+ or user asks):
+1. **Refresh data** if cache may be stale (6h+ or user asks). This also reloads season rules from the API:
 
 ```text
 cd fpl-team-creator
 python -m fpl_team_creator refresh
+python -m fpl_team_creator config
 ```
+
+The `config` command prints budget, chips, scoring, and any overrides from `config/season.json`.
 
 2. **Get squad state** (any mix):
    - Screenshot of Pick Team / Transfers / My Team: read the image, extract 15 names, bank, free transfers, chips. Confirm ambiguous names.

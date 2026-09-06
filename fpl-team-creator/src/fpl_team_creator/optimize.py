@@ -16,7 +16,12 @@ from fpl_team_creator.rules import (
 from fpl_team_creator.schema import PlayerView, Recommendation
 from fpl_team_creator.validate import validate_squad, validate_xi
 
-TRANSFER_HURDLE = 1.5  # xPts edge needed to justify using a free transfer
+TRANSFER_HURDLE = 1.5
+
+
+def sync_optimizer_from_config(cfg) -> None:
+    global TRANSFER_HURDLE
+    TRANSFER_HURDLE = cfg.transfer_hurdle
 
 
 def _solve_binary(prob: pulp.LpProblem) -> bool:

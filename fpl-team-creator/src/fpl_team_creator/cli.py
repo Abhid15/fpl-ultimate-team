@@ -12,14 +12,26 @@ from fpl_team_creator.parse import match_players
 from fpl_team_creator.recommend import format_recommendation, recommend, recommend_from_team_id
 from fpl_team_creator.report_context import ReportMeta
 from fpl_team_creator.schema import RecommendRequest, SquadPlayerIn, SquadState
+from fpl_team_creator.season_config import init_season_config
 
 
 def _load_squad(path: Path) -> SquadState:
     return SquadState.model_validate_json(path.read_text(encoding="utf-8"))
 
 
+def _init_config(config_path: Path | None, force_refresh: bool = False) -> None:
+    client = FplClient()
+    bootstrap = client.bootstrap(force=force_refresh)
+    init_season_config(bootstrap, config_path)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="fpl-team-creator", description="FPL Ultimate Team CLI")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help="Season overrides JSON (default: config/season.json or FPL_SEASON_CONFIG env)",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     rec = sub.add_parser("recommend", help="Build or improve a squad")
@@ -48,16 +60,25 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("refresh", help="Force-refresh FPL bootstrap + fixtures cache")
     sub.add_parser("firecrawl-rules", help="Scrape official help/Scout pages (FIRECRAWL_API_KEY)")
+    sub.add_parser("config", help="Print effective season settings (API + overrides)")
 
     parse = sub.add_parser("parse-names", help="Match pasted names to FPL IDs")
     parse.add_argument("--names", required=True, help="Comma-separated player names")
     parse.add_argument("--teams", default="", help="Optional comma-separated team shorts aligned with names")
 
     args = parser.parse_args(argv)
+    config_path = getattr(args, "config", None)
+
+    if args.cmd == "config":
+        _init_config(config_path)
+        from fpl_team_creator.season_config import get_config
+
+        print(json.dumps(get_config().to_dict(), indent=2))
+        return 0
 
     if args.cmd == "refresh":
+        _init_config(config_path, force_refresh=True)
         client = FplClient()
-        client.bootstrap(force=True)
         client.fixtures(force=True)
         print("Refreshed bootstrap-static and fixtures cache.")
         return 0
@@ -67,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "parse-names":
+        _init_config(config_path)
         client = FplClient()
         catalog = client.players()
         names = [n.strip() for n in args.names.split(",") if n.strip()]
@@ -84,6 +106,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "recommend":
+        _init_config(config_path)
         squad_state: SquadState | None = None
         if args.team_id:
             rec_out, squad_state, _ = recommend_from_team_id(
@@ -113,9 +136,12 @@ def main(argv: list[str] | None = None) -> int:
                 extra = f" Saved copy: {saved}"
             print(f"HTML report (rewritten): {latest}.{extra}", file=sys.stderr)
         if args.json:
+            from fpl_team_creator.season_config import get_config
+
             print(
                 json.dumps(
                     {
+                        "season": get_config().season_label,
                         "gameweek": rec_out.gameweek,
                         "mode": rec_out.mode,
                         "xpts": rec_out.xpts,

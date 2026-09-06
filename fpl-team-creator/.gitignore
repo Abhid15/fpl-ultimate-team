@@ -10,3 +10,4 @@ data/rules/.firecrawl/
 data/rules/*.log
 data/rules/*.md
 !data/rules/.gitkeep
+config/season.json
