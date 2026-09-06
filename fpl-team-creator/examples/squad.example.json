@@ -1,0 +1,30 @@
+{
+  "bank": 15,
+  "free_transfers": 1,
+  "hits_willing": 1,
+  "chips": {
+    "wildcard": true,
+    "free_hit": true,
+    "bench_boost": true,
+    "triple_captain": true,
+    "half": "first"
+  },
+  "players": [
+    { "name": "Raya", "team": "ARS" },
+    { "name": "Areola", "team": "WHU" },
+    { "name": "Gabriel", "team": "ARS" },
+    { "name": "Saliba", "team": "ARS" },
+    { "name": "Van Dijk", "team": "LIV" },
+    { "name": "Robinson", "team": "FUL" },
+    { "name": "Guehi", "team": "CRY" },
+    { "name": "Salah", "team": "LIV" },
+    { "name": "Saka", "team": "ARS" },
+    { "name": "Palmer", "team": "CHE" },
+    { "name": "Mbeumo", "team": "MUN" },
+    { "name": "Kudus", "team": "TOT" },
+    { "name": "Haaland", "team": "MCI" },
+    { "name": "Watkins", "team": "AVL" },
+    { "name": "Joao Pedro", "team": "CHE" }
+  ],
+  "notes": "Example template-ish 15. Replace with your real squad. Names must match FPL web_name or full name; add team shorts when ambiguous."
+}

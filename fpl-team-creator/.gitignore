@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+reports/latest.html
+reports/saved/
+data/cache/
+data/rules/.firecrawl/
+data/rules/*.log
+data/rules/*.md
+!data/rules/.gitkeep

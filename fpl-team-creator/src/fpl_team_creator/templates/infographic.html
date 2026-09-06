@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>FPL Ultimate Team — GW{{ reports[0].gameweek if reports else '' }}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com"/>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Oswald:wght@500;600&display=swap" rel="stylesheet"/>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-sRIl4kxILFvY47J16cr9ZwB07vP4J8+LH7qKQnuqkuIAvNWLzeN8tE5YBujZqJLB" crossorigin="anonymous"/>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css" crossorigin="anonymous"/>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/animate.css/4.1.1/animate.min.css"/>
+  <style>{{ css | safe }}</style>
+</head>
+<body>
+  <header class="hero-bar py-4 mb-4">
+    <div class="container">
+      <div class="d-flex flex-wrap align-items-center justify-content-between gap-3">
+        <div>
+          <h1 class="font-display mb-1 display-5">FPL Ultimate Team</h1>
+          <p class="mb-0 opacity-75 small"><i class="fa-solid fa-circle-info me-1"></i>{{ notice }}</p>
+        </div>
+        <div class="text-end">
+          <span class="text-white-50 small d-block">Generated {{ generated }}</span>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container pb-5">
+    {% for report in reports %}
+    <section class="mb-5 report-section" data-report-index="{{ loop.index0 }}">
+      <div class="d-flex flex-wrap align-items-center gap-2 mb-3 animate__animated animate__fadeInDown">
+        <h2 class="font-display mb-0">Gameweek {{ report.gameweek }}</h2>
+        <span class="badge badge-mode rounded-pill px-3 py-2">{{ report.mode_label }}</span>
+        {% if report.chip_label %}
+        <span class="badge badge-chip rounded-pill px-3 py-2"><i class="fa-solid fa-bolt me-1"></i>{{ report.chip_label }}</span>
+        {% endif %}
+        {% if report.team_name %}
+        <span class="text-muted small ms-auto">{{ report.team_name }}</span>
+        {% endif %}
+      </div>
+
+      <div class="row g-3 mb-4">
+        <div class="col-6 col-lg-3 animate__animated animate__fadeInUp">
+          <div class="card kpi-card">
+            <div class="card-body">
+              <div class="text-muted small mb-1"><i class="fa-solid fa-wallet me-1"></i>Bank</div>
+              <div class="kpi-value">{{ report.kpi.bank_before_label }} <i class="fa-solid fa-arrow-right fa-sm text-muted mx-1"></i> {{ report.kpi.bank_after_label }}</div>
+              {% if report.kpi.bank_delta != 0 %}
+              <span class="badge {{ 'text-bg-success' if report.kpi.bank_delta > 0 else 'text-bg-danger' }}">{{ '+' if report.kpi.bank_delta > 0 else '-' }}{{ report.kpi.bank_delta_label }}</span>
+              {% endif %}
+            </div>
+          </div>
+        </div>
+        <div class="col-6 col-lg-3 animate__animated animate__fadeInUp animate__delay-1s">
+          <div class="card kpi-card">
+            <div class="card-body">
+              <div class="text-muted small mb-1"><i class="fa-solid fa-users me-1"></i>Squad value</div>
+              <div class="kpi-value">{{ report.kpi.squad_cost_label }}</div>
+              <span class="text-muted small">of £100.0m</span>
+            </div>
+          </div>
+        </div>
+        <div class="col-6 col-lg-3 animate__animated animate__fadeInUp animate__delay-2s">
+          <div class="card kpi-card">
+            <div class="card-body">
+              <div class="text-muted small mb-1"><i class="fa-solid fa-chart-line me-1"></i>Projected pts (horizon)</div>
+              <div class="kpi-value">{{ report.kpi.xpts }}</div>
+              {% if report.kpi.captain_name %}
+              <span class="text-muted small">C GW{{ report.gameweek }}: {{ report.kpi.captain_name }} ({{ report.kpi.captain_xpts }} xPts)</span>
+              {% endif %}
+            </div>
+          </div>
+        </div>
+        <div class="col-6 col-lg-3 animate__animated animate__fadeInUp animate__delay-3s">
+          <div class="card kpi-card">
+            <div class="card-body">
+              <div class="text-muted small mb-1"><i class="fa-solid fa-minus-circle me-1"></i>Hits</div>
+              {% if report.kpi.hits == 0 %}
+              <div class="kpi-value text-success">No hit</div>
+              {% else %}
+              <div class="kpi-value text-danger">-{{ report.kpi.hit_cost }} pts</div>
+              <span class="text-muted small">{{ report.kpi.hits }} hit(s)</span>
+              {% endif %}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {% if report.baseline.xpts is not none %}
+      <div class="alert alert-light border mb-4 animate__animated animate__fadeInUp d-flex flex-wrap align-items-center gap-3">
+        <div><i class="fa-solid fa-pause-circle text-secondary me-2"></i><strong>Do nothing baseline:</strong> {{ report.baseline.xpts }} xPts</div>
+        <div>
+          <strong>Plan delta:</strong>
+          <span class="badge {{ 'text-bg-success' if report.baseline.delta and report.baseline.delta > 0 else 'text-bg-secondary' }}">
+            {{ '+' if report.baseline.delta and report.baseline.delta > 0 else '' }}{{ report.baseline.delta }} xPts
+          </span>
+        </div>
+        {% if report.xpts_no_hit is not none %}
+        <div class="text-muted small">No-hit alternative: {{ report.xpts_no_hit }} xPts</div>
+        {% endif %}
+      </div>
+      {% endif %}
+
+      {% if report.captain_shortlist %}
+      <div class="card section-card mb-4 animate__animated animate__fadeInUp">
+        <div class="card-header bg-white border-0 pt-3 pb-0">
+          <h3 class="h5 mb-0"><i class="fa-solid fa-crown me-2 text-warning"></i>Captain shortlist — GW{{ report.gameweek }}</h3>
+        </div>
+        <div class="card-body">
+          <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0">
+              <thead><tr><th>Player</th><th>Club</th><th>GW xPts</th><th>P(start)</th><th>Score</th></tr></thead>
+              <tbody>
+                {% for c in report.captain_shortlist %}
+                <tr>
+                  <td class="fw-semibold">{{ c.name }}{% if loop.first %} <i class="fa-solid fa-crown text-warning"></i>{% endif %}</td>
+                  <td>{{ c.team }}</td>
+                  <td>{{ c.gw1_xpts }}</td>
+                  <td>{{ (c.p_start * 100)|int }}%</td>
+                  <td>{{ c.captain_score }}</td>
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      {% endif %}
+
+      {% if report.fixture_ticker %}
+      <div class="card section-card mb-4 animate__animated animate__fadeInUp">
+        <div class="card-header bg-white border-0 pt-3 pb-0">
+          <h3 class="h5 mb-0"><i class="fa-solid fa-calendar-week me-2 text-primary"></i>Fixture ticker</h3>
+        </div>
+        <div class="card-body p-0">
+          <div class="table-responsive fixture-ticker">
+            <table class="table table-sm table-bordered mb-0 text-center">
+              <thead>
+                <tr>
+                  <th class="text-start">Team</th>
+                  {% for gw in report.horizon_gws %}
+                  <th>GW{{ gw }}</th>
+                  {% endfor %}
+                </tr>
+              </thead>
+              <tbody>
+                {% for row in report.fixture_ticker %}
+                <tr>
+                  <td class="text-start fw-semibold">{{ row.team }}</td>
+                  {% for cell in row.cells %}
+                  <td class="fdr-cell fdr-{{ cell.fdr }}{% if cell.dgw %} dgw{% endif %}" title="{{ cell.labels|join(', ') }}">
+                    {% for label in cell.labels %}<div class="small">{{ label }}</div>{% endfor %}
+                    {% if cell.dgw %}<span class="badge text-bg-dark" style="font-size:0.55rem">DGW</span>{% endif %}
+                  </td>
+                  {% endfor %}
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      {% endif %}
+
+      {% if report.has_transfers %}
+      <div class="card section-card mb-4 animate__animated animate__fadeInUp">
+        <div class="card-header bg-white border-0 pt-3 pb-0">
+          <h3 class="h5 mb-0"><i class="fa-solid fa-right-left me-2 text-primary"></i>Transfer board</h3>
+        </div>
+        <div class="card-body transfer-board">
+          {% for pair in report.transfer_pairs %}
+          <div class="row align-items-center mb-3 g-2 transfer-row">
+            <div class="col-12 col-md-5">
+              {% if pair.out %}
+              <div class="player-card out-card">
+                <div class="d-flex align-items-center gap-3">
+                  {% if pair.out.photo %}
+                  <img class="player-photo" src="{{ pair.out.photo }}" alt="{{ pair.out.name }}" loading="lazy"/>
+                  {% else %}
+                  <div class="player-photo placeholder"><i class="fa-solid fa-user"></i></div>
+                  {% endif %}
+                  <div class="flex-grow-1">
+                    <span class="badge text-bg-danger mb-1">OUT</span>
+                    <div class="fw-bold">{{ pair.out.name }}</div>
+                    <div class="small text-muted">{{ pair.out.pos }} · {{ pair.out.team }} · {{ pair.out.price_label }}</div>
+                    <span class="badge text-bg-secondary">{{ pair.out.xpts }} xPts (horizon)</span>
+                    {% if pair.out.xpts_horizon %}
+                    <div class="xpts-spark small text-muted mt-1">{% for v in pair.out.xpts_horizon %}{{ v }}{% if not loop.last %} · {% endif %}{% endfor %}</div>
+                    {% endif %}
+                  </div>
+                </div>
+              </div>
+              {% else %}
+              <div class="player-card out-card text-muted text-center py-4">New signing</div>
+              {% endif %}
+            </div>
+            <div class="col-12 col-md-2 text-center">
+              <i class="fa-solid fa-arrow-right transfer-arrow"></i>
+              <div class="mt-1">
+                <span class="badge xpts-delta rounded-pill {{ 'positive' if pair.xpts_delta >= 0 else 'negative' }}">
+                  {{ '+' if pair.xpts_delta >= 0 else '' }}{{ pair.xpts_delta }} xPts
+                </span>
+              </div>
+            </div>
+            <div class="col-12 col-md-5">
+              <div class="player-card in-card">
+                <div class="d-flex align-items-center gap-3">
+                  {% if pair.in.photo %}
+                  <img class="player-photo" src="{{ pair.in.photo }}" alt="{{ pair.in.name }}" loading="lazy"/>
+                  {% else %}
+                  <div class="player-photo placeholder"><i class="fa-solid fa-user"></i></div>
+                  {% endif %}
+                  <div class="flex-grow-1">
+                    <span class="badge text-bg-success mb-1">IN</span>
+                    <div class="fw-bold">{{ pair.in.name }}</div>
+                    <div class="small text-muted">{{ pair.in.pos }} · {{ pair.in.team }} · {{ pair.in.price_label }}</div>
+                    <span class="badge text-bg-secondary">{{ pair.in.xpts }} xPts (horizon)</span>
+                    {% if pair.in.xpts_horizon %}
+                    <div class="xpts-spark small text-muted mt-1">{% for v in pair.in.xpts_horizon %}{{ v }}{% if not loop.last %} · {% endif %}{% endfor %}</div>
+                    {% endif %}
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="col-12">
+              <details class="small">
+                <summary class="text-muted cursor-pointer">Why this move?</summary>
+                {% if pair.why_out %}<p class="mb-1 mt-2"><strong>Out:</strong> {{ pair.why_out }}</p>{% endif %}
+                <p class="mb-0"><strong>In:</strong> {{ pair.why_in }}</p>
+              </details>
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+      {% else %}
+      <div class="alert alert-light border mb-4 animate__animated animate__fadeInUp">
+        <i class="fa-solid fa-check-circle text-success me-2"></i>No transfers in this plan.
+      </div>
+      {% endif %}
+
+      <div class="row g-3 mb-4">
+        <div class="col-md-4 animate__animated animate__fadeInUp">
+          <div class="chart-box">
+            <h4 class="h6 mb-3"><i class="fa-solid fa-coins me-1"></i>Funds</h4>
+            <canvas id="chart-budget-{{ loop.index0 }}" class="chart-budget" height="220"></canvas>
+            <div class="small text-muted mt-2">
+              Sales {{ report.funds.sales_label }} · Buys {{ report.funds.purchases_label }}
+            </div>
+          </div>
+        </div>
+        <div class="col-md-4 animate__animated animate__fadeInUp animate__delay-1s">
+          <div class="chart-box">
+            <h4 class="h6 mb-3"><i class="fa-solid fa-scale-balanced me-1"></i>xPts in vs out</h4>
+            <div id="chart-xpts-{{ loop.index0 }}" class="chart-xpts apex-chart" style="min-height:220px"></div>
+          </div>
+        </div>
+        <div class="col-md-4 animate__animated animate__fadeInUp animate__delay-2s">
+          <div class="chart-box">
+            <h4 class="h6 mb-3"><i class="fa-solid fa-layer-group me-1"></i>Spend by position</h4>
+            <canvas id="chart-position-{{ loop.index0 }}" class="chart-position" height="220"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <div class="card section-card mb-4 animate__animated animate__fadeInUp">
+        <div class="card-header bg-white border-0 pt-3 pb-0 d-flex justify-content-between align-items-center">
+          <h3 class="h5 mb-0"><i class="fa-solid fa-futbol me-2 text-success"></i>Starting XI — {{ report.formation }}</h3>
+        </div>
+        <div class="card-body p-2">
+          <div class="pitch-panel">
+            {% for et in [1, 2, 3, 4] %}
+              {% if report.xi_rows[et] %}
+              <div class="pitch-row pitch-row-{{ et }}">
+                {% for p in report.xi_rows[et] %}
+                <div class="pitch-player{% if p.captain %} captain{% elif p.vice %} vice{% endif %}">
+                  {% if p.captain %}<i class="fa-solid fa-crown text-warning"></i>{% elif p.vice %}<span class="badge text-bg-secondary" style="font-size:0.55rem">V</span>{% endif %}
+                  <span class="name">{{ p.name }}</span>
+                  <span class="meta">{{ p.team }} · {{ p.price_label }}</span>
+                </div>
+                {% endfor %}
+              </div>
+              {% endif %}
+            {% endfor %}
+            {% if report.bench %}
+            <div class="bench-strip">
+              {% for p in report.bench %}
+              <div class="bench-player">
+                <span class="bench-order">{{ loop.index }}</span>
+                <div class="fw-semibold">{{ p.name }}</div>
+                <div class="text-muted">{{ p.pos }}</div>
+              </div>
+              {% endfor %}
+            </div>
+            {% endif %}
+          </div>
+        </div>
+      </div>
+
+      {% if report.differentials %}
+      <div class="mb-3 animate__animated animate__fadeInUp">
+        <span class="text-muted small me-2">Differentials:</span>
+        {% for d in report.differentials %}
+        <span class="badge text-bg-light text-dark border me-1">{{ d.name }} ({{ d.owned }}%)</span>
+        {% endfor %}
+      </div>
+      {% endif %}
+
+      {% if report.watchouts %}
+      <div class="accordion mb-4 animate__animated animate__fadeInUp" id="watchouts-{{ loop.index0 }}">
+        <div class="accordion-item border-0 shadow-sm rounded">
+          <h2 class="accordion-header">
+            <button class="accordion-button collapsed rounded" type="button" data-bs-toggle="collapse" data-bs-target="#watchouts-body-{{ loop.index0 }}">
+              <i class="fa-solid fa-triangle-exclamation text-warning me-2"></i>Watch-outs ({{ report.watchouts|length }})
+            </button>
+          </h2>
+          <div id="watchouts-body-{{ loop.index0 }}" class="accordion-collapse collapse" data-bs-parent="#watchouts-{{ loop.index0 }}">
+            <div class="accordion-body small">
+              <ul class="mb-0 ps-3">
+                {% for note in report.watchouts %}
+                <li>{{ note }}</li>
+                {% endfor %}
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+      {% endif %}
+
+      {% if not loop.last %}<hr class="my-5"/>{% endif %}
+    </section>
+    {% endfor %}
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/js/bootstrap.bundle.min.js" integrity="sha384-FKyoEForCGlyvwx9Hj09JcYn3nv7wiPVlz7YYwJrWVcXK/BmnVDxM+D2scQbITxI" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/apexcharts@3.54.1/dist/apexcharts.min.js"></script>
+  <script>
+    window.FPL_REPORT = {{ charts_json | safe }};
+
+    document.addEventListener("DOMContentLoaded", function () {
+      window.FPL_REPORT.forEach(function (report, idx) {
+        var budgetCtx = document.getElementById("chart-budget-" + idx);
+        if (budgetCtx) {
+          new Chart(budgetCtx, {
+            type: "doughnut",
+            data: {
+              labels: report.budget.labels,
+              datasets: [{
+                data: report.budget.values,
+                backgroundColor: ["#047857", "#1e40af"],
+                borderWidth: 0
+              }]
+            },
+            options: {
+              responsive: true,
+              plugins: { legend: { position: "bottom" } }
+            }
+          });
+        }
+
+        var posCtx = document.getElementById("chart-position-" + idx);
+        if (posCtx) {
+          new Chart(posCtx, {
+            type: "bar",
+            data: {
+              labels: report.position_spend.labels,
+              datasets: [{
+                label: "£m",
+                data: report.position_spend.values,
+                backgroundColor: ["#fbbf24", "#3b82f6", "#10b981", "#ef4444"]
+              }]
+            },
+            options: {
+              indexAxis: "y",
+              responsive: true,
+              plugins: { legend: { display: false } },
+              scales: { x: { beginAtZero: true } }
+            }
+          });
+        }
+
+        var xptsEl = document.getElementById("chart-xpts-" + idx);
+        if (xptsEl && typeof ApexCharts !== "undefined") {
+          new ApexCharts(xptsEl, {
+            chart: { type: "bar", height: 220, toolbar: { show: false } },
+            plotOptions: { bar: { horizontal: false, columnWidth: "55%", borderRadius: 4 } },
+            dataLabels: { enabled: false },
+            series: [
+              { name: "Out", data: report.xpts_compare.out },
+              { name: "In", data: report.xpts_compare.in }
+            ],
+            xaxis: { categories: report.xpts_compare.categories },
+            colors: ["#be123c", "#047857"],
+            legend: { position: "bottom" }
+          }).render();
+        }
+      });
+    });
+  </script>
+</body>
+</html>
