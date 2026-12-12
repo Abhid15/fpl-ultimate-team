@@ -1,37 +1,43 @@
 # FPL strategy heuristics
 
-Apply after the optimizer returns a legal squad. Do not override hard constraints. Chip windows come from `python -m fpl_team_creator config`, not hardcoded GW numbers.
+Use these after the optimizer returns a legal squad. Do not break squad, club, or formation rules. Chip windows come from `python -m fpl_team_creator config`, not from a memorised gameweek number.
 
-## Structure
+## What the solver is doing
 
-- Horizon: next **3–6** Gameweeks of fixtures, not a single opponent.
-- 1–2 premiums (often a Haaland-type captain magnet + a premium mid), then value DefCon defenders/mids.
-- Max 3 per club. A fourth from a good fixture run is illegal.
-- Hits (−4): need roughly **6+ xPts** edge on the horizon vs the no-hit alternative. Prefer banking transfers toward a fixture swing. The optimizer applies a **1.5 xPts hurdle** per free transfer and **−4 per hit** in its objective.
+- It picks the 15, then a lineup and captain **for each gameweek** in the horizon. Bench players are worth a fraction of a starter (the second keeper almost nothing).
+- A free transfer you do not use has a small value, because up to 5 can be banked. Do not spend one for a marginal upgrade.
+- Hits are off unless `hits_willing` or `--hits` is set. When they are on, each extra transfer costs `hit_cost` (4 by default) inside the objective. A hit has to beat that, not a vague extra target.
+- Free Hit uses one gameweek. Wildcard uses at least six.
+- Doubles add every fixture, including the captain and Triple Captain. Blanks are zero.
 
-## Default profile
+## Minutes, flags, prices
 
-- **conservative**: tilt toward high `selected_by_percent`.
-- **balanced**: raw xPts (default).
-- **differential**: slight boost to players under ~20% ownership. Keep 2–4 differentials, not a whole unique 15.
+- Trust start rate, not “100% available”. Two starts in fourteen games is a rotation pick.
+- “Unknown return” and a 0% flag are not transfer targets. “Expected back” only scores gameweeks after that date.
+- Price projections are a tie-break (buy before a rise, don’t chase a fall). They are not points.
+- If attack/defence strengths are 0, the tool says so and uses official difficulty plus team xG. An easy fixture must outscore a hard one.
 
-## Chips (first half expires at `chip_half_last_gw` from config)
+## Profiles
 
-- **Bench Boost**: do not burn on a random midweek GW unless all 15 have minutes. Prefer post-Wildcard or a Double GW.
-- **Wildcard**: GW4–6 is the usual first-half window once minutes/set pieces stabilize. Use earlier only if the squad is structurally broken (injuries, 3+ blanks).
-- **Free Hit**: blanks and one-week DGWs only — not a normal GW.
-- **Triple Captain**: premium home vs weak/promoted side, or a DGW. Official coverage often flags Haaland in easy homes.
+- **conservative:** tilt to high ownership
+- **balanced:** raw expected points (default)
+- **differential:** a small boost under ~20% owned. Keep a few, not fifteen
 
-One chip per GW. Unused first-half chips die; they do not carry to GW20.
+## Chips
 
-## Captain
+Read `chips` output. In general:
 
-Highest xPts in the XI with high `P(start)`. Vice-captain is the second-safest starter, not a differential who might blank.
+- Bench Boost when the bench has fixtures, often on a double or just after a Wildcard
+- Free Hit for a blank or a one-week double, never the first gameweek, and not on both sides of the half-time deadline
+- Triple Captain on the best captain gameweek (home, weak opponent, or a double), not automatically this week
+- Wildcard when the 15 is structurally wrong. Play it inside the current half, before the deadline, not “in gameweeks 4–6” as a rule
 
-## Bench
+One chip per gameweek. Unused first-half chips do not carry over.
 
-Order outfield by xPts. If the XI has only 3 DEF, put a defender first on the outfield bench so autosubs stay legal.
+## Captain and bench
 
-## Explain in FPL language
+Captain the highest projected starter with a real chance of playing. Vice is the next safest starter. If the XI has only three defenders, the first outfield sub should be a defender.
 
-Write full sentences. Give **Players out** and **Players in** as separate sections, each player with a why (fixtures, rotation, price, DefCon, clashes). Do not dump raw optimizer lines or markdown tables. Hits vs no-hit belongs in the opening paragraph.
+## How to explain it
+
+The chat reply is the short bullet list in SKILL.md (gameweek, moves, bank, captain, chip, link to the HTML). The HTML report and the CLI prose carry the full sentences. Do not paste both.

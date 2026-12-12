@@ -207,12 +207,21 @@ def init_season_config(
 ) -> SeasonConfig:
     """Load season rules: FPL API bootstrap + optional JSON overrides. Call at CLI startup."""
     global _ACTIVE
+    from fpl_team_creator.errors import FplError
+
+    resolved = resolve_config_path(config_path)
+    explicit = config_path is not None or bool(os.environ.get("FPL_SEASON_CONFIG"))
+    if explicit and resolved is not None and not resolved.exists():
+        raise FplError(
+            f"Config file not found: {resolved}",
+            code="config_missing",
+            hint="Pass an existing JSON file to --config, or omit the flag to use the live FPL rules.",
+        )
     if bootstrap is not None:
         cfg = from_bootstrap(bootstrap)
     else:
         cfg = SeasonConfig()
-    resolved = resolve_config_path(config_path)
-    if resolved:
+    if resolved and resolved.exists():
         cfg = _apply_overrides(cfg, _load_overrides(resolved), resolved)
     _ACTIVE = cfg
     from fpl_team_creator.rules import sync_from_config

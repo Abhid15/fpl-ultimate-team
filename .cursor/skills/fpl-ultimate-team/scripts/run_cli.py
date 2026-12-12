@@ -11,9 +11,14 @@ ROOT = Path(__file__).resolve().parents[4] / "fpl-team-creator"
 
 
 def main() -> int:
+    if not (ROOT / "src" / "fpl_team_creator").is_dir():
+        print(f"FPL package not found at {ROOT}", file=sys.stderr)
+        return 1
     env = os.environ.copy()
+    env.setdefault("PYTHONIOENCODING", "utf-8")
     extra = str(ROOT / "src")
-    env["PYTHONPATH"] = extra + ((";" + env["PYTHONPATH"]) if env.get("PYTHONPATH") else "")
+    previous = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = extra if not previous else extra + os.pathsep + previous
     return subprocess.call(
         [sys.executable, "-m", "fpl_team_creator", *sys.argv[1:]],
         cwd=str(ROOT),

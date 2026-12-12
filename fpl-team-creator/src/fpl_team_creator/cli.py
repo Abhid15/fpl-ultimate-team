@@ -8,6 +8,8 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from fpl_team_creator.chips import format_plan, plan_chips
+from fpl_team_creator.coerce import parse_bank, parse_int
 from fpl_team_creator.envload import load_dotenv
 from fpl_team_creator.errors import FplError, format_validation_error
 from fpl_team_creator.fetch import FplClient
@@ -15,7 +17,14 @@ from fpl_team_creator.firecrawl_rules import refresh_rules
 from fpl_team_creator.html_report import save_snapshot, write_latest
 from fpl_team_creator.output import recommendation_payload
 from fpl_team_creator.parse import match_players
-from fpl_team_creator.recommend import format_recommendation, recommend, recommend_from_team_id
+from fpl_team_creator.recommend import (
+    entry_squad,
+    format_recommendation,
+    load_catalog,
+    recommend,
+    recommend_from_team_id,
+    resolve_current,
+)
 from fpl_team_creator.report_context import ReportMeta
 from fpl_team_creator.schema import RecommendRequest, SquadPlayerIn, SquadState
 from fpl_team_creator.season_config import init_season_config
@@ -46,7 +55,61 @@ def _load_squad(path: Path) -> SquadState:
         ) from exc
 
 
+_CHIP_ALIASES = {
+    "wildcard": "wildcard",
+    "wc": "wildcard",
+    "freehit": "free_hit",
+    "free_hit": "free_hit",
+    "fh": "free_hit",
+    "bboost": "bench_boost",
+    "bench_boost": "bench_boost",
+    "bb": "bench_boost",
+    "3xc": "triple_captain",
+    "triple_captain": "triple_captain",
+    "tc": "triple_captain",
+}
+
+
+def _parse_chip_spec(spec: str) -> dict[str, bool]:
+    chosen: set[str] = set()
+    unknown: list[str] = []
+    for part in spec.split(","):
+        key = part.strip().lower().replace("-", "_").replace(" ", "_")
+        if not key:
+            continue
+        if key not in _CHIP_ALIASES:
+            unknown.append(part.strip())
+        else:
+            chosen.add(_CHIP_ALIASES[key])
+    if unknown:
+        raise FplError(
+            "Unknown chip(s): " + ", ".join(unknown),
+            code="invalid_chips",
+            hint="Use wildcard, free_hit, bench_boost, triple_captain (or wc, fh, bb, tc).",
+        )
+    return {name: name in chosen for name in ("wildcard", "free_hit", "bench_boost", "triple_captain")}
+
+
+def _apply_squad_flags(squad: SquadState, args: argparse.Namespace) -> SquadState:
+    data = squad.model_dump()
+    if getattr(args, "free_transfers", None) is not None:
+        data["free_transfers"] = parse_int(args.free_transfers, lo=0, hi=5)
+    if getattr(args, "bank", None) is not None:
+        data["bank"] = parse_bank(args.bank)
+    if getattr(args, "hits", None) is not None:
+        data["hits_willing"] = parse_int(args.hits, lo=0, hi=5)
+    if getattr(args, "chips", None):
+        data["chips"].update(_parse_chip_spec(args.chips))
+    return SquadState.model_validate(data)
+
+
 def _init_config(config_path: Path | None, force_refresh: bool = False) -> None:
+    if config_path is not None and not config_path.exists():
+        raise FplError(
+            f"Config file not found: {config_path}",
+            code="config_missing",
+            hint="Pass an existing JSON file to --config, or omit the flag to use the live FPL rules.",
+        )
     progress("Loading season rules from FPL API" + (" (force refresh)" if force_refresh else ""))
     client = FplClient()
     bootstrap = client.bootstrap(force=force_refresh)
@@ -83,6 +146,14 @@ def _build_parser() -> argparse.ArgumentParser:
     rec.add_argument("--horizon", default="3", help="Gameweeks to model (1-8, default 3)")
     rec.add_argument("--profile", default="balanced", help="conservative | balanced | differential")
     rec.add_argument("--max-transfers", default=None)
+    rec.add_argument("--free-transfers", default=None, help="Override free transfers (0-5). Hits stay off unless --hits is set.")
+    rec.add_argument("--bank", default=None, help="Override bank (tenths, or £0.8m)")
+    rec.add_argument("--hits", default=None, help="Hits willing to take. Default is 0 (no hits).")
+    rec.add_argument(
+        "--chips",
+        default=None,
+        help="Comma list of chips still available: wildcard,free_hit,bench_boost,triple_captain",
+    )
     rec.add_argument("--json", action="store_true")
     rec.add_argument("--no-html", action="store_true", help="Skip writing reports/latest.html")
     rec.add_argument(
@@ -95,6 +166,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip printing the text report to stdout when HTML is written",
     )
+
+    chips = sub.add_parser("chips", help="Compare chip value over the next gameweeks")
+    chips.add_argument("--squad", type=Path, help="Path to squad JSON")
+    chips.add_argument("--team-id", type=int, help="Public FPL entry ID")
+    chips.add_argument("--horizon", default="8", help="Gameweeks to scan (1-8)")
+    chips.add_argument("--free-transfers", default=None)
+    chips.add_argument("--bank", default=None)
+    chips.add_argument("--hits", default=None)
+    chips.add_argument("--chips", default=None, help="Chips still available")
+    chips.add_argument("--json", action="store_true")
 
     sub.add_parser("refresh", help="Force-refresh FPL bootstrap + fixtures cache")
     sub.add_parser("firecrawl-rules", help="Scrape official help/Scout pages (FIRECRAWL_API_KEY)")
@@ -169,6 +250,40 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             return 1
         return 0
 
+    if args.cmd == "chips":
+        if args.team_id is None and not args.squad:
+            parser.error("--squad or --team-id is required")
+        _init_config(config_path)
+        horizon = parse_int(args.horizon, default=8, lo=1, hi=8)
+        client = FplClient()
+        if args.team_id is not None:
+            squad_state = _apply_squad_flags(entry_squad(args.team_id, client)[0], args)
+        else:
+            squad_state = _apply_squad_flags(_load_squad(args.squad), args)
+        _catalog, gw, _, _, fixtures, teams, _ = load_catalog(
+            client, horizon, "balanced", use_overlay=False
+        )
+        current, unmatched = resolve_current(squad_state, catalog)
+        if unmatched:
+            raise FplError(
+                "Could not match: " + ", ".join(unmatched),
+                code="unmatched_players",
+                hint="Add club shorts and try again.",
+            )
+        plan = plan_chips(
+            squad=[player for player, _ in current],
+            fixtures=fixtures,
+            team_ids=list(teams),
+            next_event=gw,
+            chips=squad_state.chips,
+            horizon=horizon,
+        )
+        if args.json:
+            print(json.dumps(plan, indent=2))
+        else:
+            print(format_plan(plan))
+        return 0
+
     if args.cmd == "recommend":
         squad_state: SquadState | None = None
         rec_out = None
@@ -183,9 +298,22 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             rec_out, squad_state, _ = recommend_from_team_id(
                 args.team_id, args.mode, args.horizon, args.profile
             )
+            if any(
+                getattr(args, name, None) is not None
+                for name in ("free_transfers", "bank", "hits", "chips")
+            ):
+                squad_state = _apply_squad_flags(squad_state, args)
+                req = RecommendRequest(
+                    squad=squad_state,
+                    mode=args.mode,
+                    horizon=args.horizon,
+                    profile=args.profile,
+                    max_transfers=args.max_transfers,
+                )
+                rec_out, _ = recommend(req)
         else:
             if args.squad:
-                squad_state = _load_squad(args.squad)
+                squad_state = _apply_squad_flags(_load_squad(args.squad), args)
             elif str(args.mode).strip().lower() not in {"fresh", ""}:
                 parser.error("--squad or --team-id is required unless --mode fresh")
             try:

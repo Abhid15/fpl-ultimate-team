@@ -1,7 +1,7 @@
 {
   "bank": 15,
   "free_transfers": 1,
-  "hits_willing": 1,
+  "hits_willing": 0,
   "chips": {
     "wildcard": true,
     "free_hit": true,
@@ -11,20 +11,20 @@
   },
   "players": [
     { "name": "Raya", "team": "ARS" },
-    { "name": "Areola", "team": "WHU" },
+    { "name": "Kinsky", "team": "TOT" },
     { "name": "Gabriel", "team": "ARS" },
     { "name": "Saliba", "team": "ARS" },
     { "name": "Van Dijk", "team": "LIV" },
     { "name": "Robinson", "team": "FUL" },
-    { "name": "Guehi", "team": "CRY" },
-    { "name": "Salah", "team": "LIV" },
+    { "name": "Richards", "team": "CRY" },
+    { "name": "B.Fernandes", "team": "MUN" },
     { "name": "Saka", "team": "ARS" },
     { "name": "Palmer", "team": "CHE" },
     { "name": "Mbeumo", "team": "MUN" },
     { "name": "Kudus", "team": "TOT" },
     { "name": "Haaland", "team": "MCI" },
     { "name": "Watkins", "team": "AVL" },
-    { "name": "Joao Pedro", "team": "CHE" }
+    { "name": "João Pedro", "team": "CHE" }
   ],
-  "notes": "Example template-ish 15. Replace with your real squad. Names must match FPL web_name or full name; add team shorts when ambiguous."
+  "notes": "Template 15 of players in the current game. Hits are off unless hits_willing is raised. Areola, Guehi and Salah are no longer in FPL, so this file uses Kinsky, Richards and B.Fernandes."
 }
