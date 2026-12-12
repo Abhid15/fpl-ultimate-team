@@ -3,34 +3,72 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import traceback
 from pathlib import Path
 
+from pydantic import ValidationError
+
+from fpl_team_creator.envload import load_dotenv
+from fpl_team_creator.errors import FplError, format_validation_error
 from fpl_team_creator.fetch import FplClient
 from fpl_team_creator.firecrawl_rules import refresh_rules
 from fpl_team_creator.html_report import save_snapshot, write_latest
+from fpl_team_creator.output import recommendation_payload
 from fpl_team_creator.parse import match_players
 from fpl_team_creator.recommend import format_recommendation, recommend, recommend_from_team_id
 from fpl_team_creator.report_context import ReportMeta
 from fpl_team_creator.schema import RecommendRequest, SquadPlayerIn, SquadState
 from fpl_team_creator.season_config import init_season_config
+from fpl_team_creator.session import write_session
+from fpl_team_creator.telemetry import configure, debug_enabled, emit, progress, span
 
 
 def _load_squad(path: Path) -> SquadState:
-    return SquadState.model_validate_json(path.read_text(encoding="utf-8"))
+    if not path.exists():
+        raise FplError(
+            f"Squad file not found: {path}",
+            code="squad_missing",
+            hint="Write examples/squad.working.json with 15 names, bank (8 = £0.8m), and free_transfers.",
+        )
+    try:
+        return SquadState.model_validate_json(path.read_text(encoding="utf-8"))
+    except ValidationError as exc:
+        raise FplError(
+            format_validation_error(exc),
+            code="invalid_squad",
+            hint="Bank is tenths of a million (8 = £0.8m). Include exactly 15 player objects.",
+        ) from exc
+    except OSError as exc:
+        raise FplError(
+            f"Could not read squad file: {path}",
+            code="squad_unreadable",
+            hint="Check the path and file encoding (UTF-8).",
+        ) from exc
 
 
 def _init_config(config_path: Path | None, force_refresh: bool = False) -> None:
+    progress("Loading season rules from FPL API" + (" (force refresh)" if force_refresh else ""))
     client = FplClient()
     bootstrap = client.bootstrap(force=force_refresh)
     init_season_config(bootstrap, config_path)
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="fpl-team-creator", description="FPL Ultimate Team CLI")
     parser.add_argument(
         "--config",
         type=Path,
         help="Season overrides JSON (default: config/season.json or FPL_SEASON_CONFIG env)",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Print JSON telemetry to stderr (also FPL_DEBUG=1)",
+    )
+    parser.add_argument(
+        "--quiet-progress",
+        action="store_true",
+        help="Hide [fpl] step logs on stderr",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -40,11 +78,11 @@ def main(argv: list[str] | None = None) -> int:
     rec.add_argument(
         "--mode",
         default="transfers",
-        choices=["fresh", "transfers", "free_hit", "bench_boost", "triple_captain", "wildcard"],
+        help="fresh | transfers | free_hit | bench_boost | triple_captain | wildcard (aliases: wc, fh)",
     )
-    rec.add_argument("--horizon", type=int, default=3)
-    rec.add_argument("--profile", default="balanced", choices=["conservative", "balanced", "differential"])
-    rec.add_argument("--max-transfers", type=int, default=None)
+    rec.add_argument("--horizon", default="3", help="Gameweeks to model (1-8, default 3)")
+    rec.add_argument("--profile", default="balanced", help="conservative | balanced | differential")
+    rec.add_argument("--max-transfers", default=None)
     rec.add_argument("--json", action="store_true")
     rec.add_argument("--no-html", action="store_true", help="Skip writing reports/latest.html")
     rec.add_argument(
@@ -65,8 +103,10 @@ def main(argv: list[str] | None = None) -> int:
     parse = sub.add_parser("parse-names", help="Match pasted names to FPL IDs")
     parse.add_argument("--names", required=True, help="Comma-separated player names")
     parse.add_argument("--teams", default="", help="Optional comma-separated team shorts aligned with names")
+    return parser
 
-    args = parser.parse_args(argv)
+
+def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     config_path = getattr(args, "config", None)
 
     if args.cmd == "config":
@@ -77,9 +117,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "refresh":
-        _init_config(config_path, force_refresh=True)
-        client = FplClient()
-        client.fixtures(force=True)
+        with span("refresh"):
+            _init_config(config_path, force_refresh=True)
+            client = FplClient()
+            client.fixtures(force=True)
         print("Refreshed bootstrap-static and fixtures cache.")
         return 0
 
@@ -88,46 +129,85 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "parse-names":
+        names = [n.strip() for n in args.names.split(",") if n.strip()]
+        if not names:
+            raise FplError(
+                "No player names to match.",
+                code="empty_names",
+                hint='Pass --names "Salah,Haaland,Raya".',
+            )
         _init_config(config_path)
         client = FplClient()
         catalog = client.players()
-        names = [n.strip() for n in args.names.split(",") if n.strip()]
         teams = [t.strip() for t in args.teams.split(",")] if args.teams else []
         items = [
             SquadPlayerIn(name=n, team=teams[i] if i < len(teams) and teams[i] else None)
             for i, n in enumerate(names)
         ]
         matched, unmatched = match_players(items, catalog)
-        for item, player in matched:
-            print(f"{item.name} -> {player.id} {player.web_name} {player.team_short} {player.now_cost}")
+        payload = {
+            "ok": not unmatched,
+            "schema_version": 1,
+            "matched": [
+                {
+                    "input": item.name,
+                    "id": player.id,
+                    "web_name": player.web_name,
+                    "team": player.team_short,
+                    "now_cost": player.now_cost,
+                }
+                for item, player in matched
+            ],
+            "unmatched": unmatched,
+        }
+        print(json.dumps(payload, indent=2))
         if unmatched:
-            print("Unmatched:", ", ".join(unmatched), file=sys.stderr)
+            print(
+                "Fix: add club shorts with --teams, then rewrite examples/squad.working.json.",
+                file=sys.stderr,
+            )
             return 1
         return 0
 
     if args.cmd == "recommend":
-        _init_config(config_path)
         squad_state: SquadState | None = None
-        if args.team_id:
+        rec_out = None
+        if args.team_id is not None:
+            if args.team_id < 1:
+                raise FplError(
+                    "Team ID must be a positive integer.",
+                    code="invalid_team_id",
+                    hint="Use your public FPL entry number from the URL, not a password.",
+                )
+            _init_config(config_path)
             rec_out, squad_state, _ = recommend_from_team_id(
                 args.team_id, args.mode, args.horizon, args.profile
             )
         else:
             if args.squad:
                 squad_state = _load_squad(args.squad)
-            elif args.mode != "fresh":
+            elif str(args.mode).strip().lower() not in {"fresh", ""}:
                 parser.error("--squad or --team-id is required unless --mode fresh")
-            req = RecommendRequest(
-                squad=squad_state,
-                mode=args.mode,
-                horizon=args.horizon,
-                profile=args.profile,
-                max_transfers=args.max_transfers,
-            )
+            try:
+                req = RecommendRequest(
+                    squad=squad_state,
+                    mode=args.mode,
+                    horizon=args.horizon,
+                    profile=args.profile,
+                    max_transfers=args.max_transfers,
+                )
+            except ValidationError as exc:
+                raise FplError(
+                    format_validation_error(exc),
+                    code="invalid_request",
+                    hint="horizon is 1-8; mode is transfers/wildcard/free_hit/bench_boost/triple_captain/fresh.",
+                ) from exc
+            _init_config(config_path)
             rec_out, _ = recommend(req)
         report_meta: list[ReportMeta] | None = None
         if squad_state is not None:
             report_meta = [ReportMeta(bank_before=squad_state.bank)]
+        latest = None
         if not args.no_html:
             latest = write_latest([rec_out], meta=report_meta)
             extra = ""
@@ -135,33 +215,53 @@ def main(argv: list[str] | None = None) -> int:
                 saved = save_snapshot([rec_out], meta=report_meta)
                 extra = f" Saved copy: {saved}"
             print(f"HTML report (rewritten): {latest}.{extra}", file=sys.stderr)
+        write_session(
+            {
+                "cmd": "recommend",
+                "mode": rec_out.mode,
+                "gameweek": rec_out.gameweek,
+                "squad_path": str(args.squad) if args.squad else None,
+                "team_id": args.team_id,
+                "report": str(latest) if latest else None,
+            }
+        )
+        payload = recommendation_payload(rec_out)
         if args.json:
-            from fpl_team_creator.season_config import get_config
-
-            print(
-                json.dumps(
-                    {
-                        "season": get_config().season_label,
-                        "gameweek": rec_out.gameweek,
-                        "mode": rec_out.mode,
-                        "xpts": rec_out.xpts,
-                        "hits": rec_out.hits,
-                        "captain": rec_out.captain_id,
-                        "vice": rec_out.vice_id,
-                        "xi": [p.web_name for p in rec_out.xi],
-                        "bench": [p.web_name for p in rec_out.bench],
-                        "in": [p.web_name for p in rec_out.transfers_in],
-                        "out": [p.web_name for p in rec_out.transfers_out],
-                        "notes": rec_out.notes,
-                    },
-                    indent=2,
-                )
-            )
+            print(json.dumps(payload, indent=2))
         elif not (args.quiet_text and not args.no_html):
             print(format_recommendation(rec_out))
         return 0
 
     return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    load_dotenv()
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    configure(debug=bool(getattr(args, "debug", False)), quiet_progress=bool(getattr(args, "quiet_progress", False)))
+    emit("cli.start", cmd=getattr(args, "cmd", None))
+    try:
+        status = _dispatch(args, parser)
+        emit("cli.end", cmd=args.cmd, status=status, ok=status == 0)
+        return status
+    except FplError as exc:
+        emit("cli.end", cmd=args.cmd, ok=False, code=exc.code)
+        print(exc.user_message(), file=sys.stderr)
+        return exc.status
+    except ValidationError as exc:
+        wrapped = FplError(format_validation_error(exc), code="invalid_input")
+        emit("cli.end", cmd=args.cmd, ok=False, code=wrapped.code)
+        print(wrapped.user_message(), file=sys.stderr)
+        return 1
+    except Exception as exc:
+        emit("cli.end", cmd=args.cmd, ok=False, error=type(exc).__name__)
+        print("The FPL tool hit an unexpected error.", file=sys.stderr)
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        print("Fix: re-run with --debug for a traceback, or file an issue with that message.", file=sys.stderr)
+        if debug_enabled():
+            traceback.print_exc()
+        return 1
 
 
 if __name__ == "__main__":

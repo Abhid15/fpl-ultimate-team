@@ -67,6 +67,7 @@ When this skill is active, the agent should:
 5. Reply in **4–6 bullets**: GW, mode, top moves, bank after, captain, link to `latest.html`.
 6. **Never** write HTML in chat — the tool generates it.
 7. **Never** save a report snapshot unless the user asks (`--save-report`).
+8. On CLI errors, quote the `Fix:` hint. Reuse `examples/squad.working.json` in the same chat. Run `pytest` after Python edits.
 
 Full agent workflow lives in [SKILL.md](SKILL.md).
 

@@ -6,6 +6,8 @@ __pycache__/
 reports/latest.html
 reports/saved/
 data/cache/
+data/logs/
+data/session.json
 data/rules/.firecrawl/
 data/rules/*.log
 data/rules/*.md

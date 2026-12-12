@@ -11,6 +11,8 @@ fpl-team-creator/reports/latest.html
 fpl-team-creator/reports/saved/
 fpl-team-creator/data/cache/*
 !fpl-team-creator/data/cache/.gitkeep
+fpl-team-creator/data/logs/
+fpl-team-creator/data/session.json
 fpl-team-creator/data/rules/.firecrawl/
 fpl-team-creator/data/rules/*.log
 fpl-team-creator/data/rules/*.md

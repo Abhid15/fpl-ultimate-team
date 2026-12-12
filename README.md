@@ -64,7 +64,7 @@ Transfer board · fund KPIs · fixture ticker · captain shortlist · pitch XI.
 <td valign="top">
 
 ### 🧪 Tested & tool-first
-17 pytest cases. Agent uses `--quiet-text` so chat stays short and tokens stay cheap.
+Pytest covers validation, CLI errors, mocked FPL HTTP, and the optimizer. Agent uses `--quiet-text` so chat stays short.
 
 </td>
 </tr>

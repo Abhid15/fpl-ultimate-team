@@ -8,7 +8,9 @@ from typing import Any
 
 import httpx
 
+from fpl_team_creator.errors import FplError
 from fpl_team_creator.schema import PlayerView
+from fpl_team_creator.telemetry import span
 
 BASE = "https://fantasy.premierleague.com/api"
 CACHE_DIR = Path(__file__).resolve().parents[2] / "data" / "cache"
@@ -71,10 +73,37 @@ class FplClient:
             if cached is not None:
                 return cached
         url = f"{BASE}{path}"
-        with httpx.Client(headers=HEADERS, timeout=30.0, follow_redirects=True) as client:
-            response = client.get(url)
-            response.raise_for_status()
-            data = response.json()
+        with span("fpl_api", path=path, cache=cache_name):
+            try:
+                with httpx.Client(headers=HEADERS, timeout=30.0, follow_redirects=True) as client:
+                    response = client.get(url)
+                    response.raise_for_status()
+                    data = response.json()
+            except httpx.TimeoutException as exc:
+                raise FplError(
+                    "The official FPL API timed out.",
+                    code="api_timeout",
+                    hint="Wait a minute and run `python -m fpl_team_creator refresh`.",
+                ) from exc
+            except httpx.HTTPStatusError as exc:
+                status = exc.response.status_code
+                if status == 404:
+                    raise FplError(
+                        "FPL returned 404 for that request.",
+                        code="api_not_found",
+                        hint="If you passed a Team ID, check it is a public numeric entry ID — not a password or someone else's URL.",
+                    ) from exc
+                raise FplError(
+                    f"FPL API returned HTTP {status}.",
+                    code="api_http",
+                    hint="Try `python -m fpl_team_creator refresh`. If it keeps failing, FPL may be down.",
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise FplError(
+                    "Could not reach fantasy.premierleague.com.",
+                    code="api_network",
+                    hint="Check your internet connection, then retry refresh.",
+                ) from exc
         if cache_name:
             self._write_cache(cache_name, data)
         return data

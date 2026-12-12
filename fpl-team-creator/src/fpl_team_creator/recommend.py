@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from fpl_team_creator.coerce import parse_int, parse_mode, parse_profile
+from fpl_team_creator.errors import FplError
 from fpl_team_creator.fetch import FplClient
 from fpl_team_creator.model import gw1_xpts, score_players
 from fpl_team_creator.optimize import optimize
@@ -9,6 +11,7 @@ from fpl_team_creator.rules import POSITIONS, pounds
 from fpl_team_creator.season_config import get_config
 from fpl_team_creator.report_context import build_fixture_ticker
 from fpl_team_creator.schema import PlayerView, RecommendRequest, Recommendation, SquadState
+from fpl_team_creator.telemetry import progress, span
 
 
 def load_catalog(client: FplClient, horizon: int, profile: str, use_overlay: bool = True):
@@ -40,61 +43,77 @@ def resolve_current(
 
 
 def recommend(req: RecommendRequest, client: FplClient | None = None) -> tuple[Recommendation, list[str]]:
+    req = RecommendRequest.model_validate(req) if not isinstance(req, RecommendRequest) else req
     client = client or FplClient()
-    catalog, gw, overlay_notes, _, fixtures, teams, horizon_gws = load_catalog(
-        client, req.horizon, req.profile
-    )
-    notes = list(overlay_notes)
-    current: list[tuple[PlayerView, int]] = []
-    bank = 1000
-    ft = req.squad.free_transfers if req.squad else 1
-    hits_willing = req.squad.hits_willing if req.squad else 0
+    progress("Loading FPL catalog and fixtures")
+    with span("recommend", mode=req.mode, horizon=req.horizon):
+        catalog, gw, overlay_notes, _, fixtures, teams, horizon_gws = load_catalog(
+            client, req.horizon, req.profile
+        )
+        notes = list(overlay_notes)
+        current: list[tuple[PlayerView, int]] = []
+        bank = 1000
+        ft = req.squad.free_transfers if req.squad else 1
+        hits_willing = req.squad.hits_willing if req.squad else 0
 
-    if req.squad:
-        bank = req.squad.bank
-        current, unmatched = resolve_current(req.squad, catalog)
-        if unmatched:
-            notes.append("Unmatched names: " + "; ".join(unmatched))
-        if req.mode != "fresh" and len(current) != 15 and unmatched:
-            notes.append("Need 15 matched players for transfer modes. Confirm names/team codes.")
-        chip_note = get_config().chip_expiry_note(gw)
-        if chip_note:
-            notes.append(chip_note)
+        if req.squad:
+            bank = req.squad.bank
+            current, unmatched = resolve_current(req.squad, catalog)
+            if unmatched:
+                raise FplError(
+                    "Could not match: " + ", ".join(unmatched),
+                    code="unmatched_players",
+                    hint='Re-run parse-names with club shorts, e.g. --teams "LIV,MCI,ARS".',
+                )
+            if req.mode != "fresh" and len(current) != 15:
+                raise FplError(
+                    f"Need 15 matched players for {req.mode}, got {len(current)}.",
+                    code="squad_size",
+                    hint="Extract all 15 names from the screenshot or squad JSON.",
+                )
+            chip_note = get_config().chip_expiry_note(gw)
+            if chip_note:
+                notes.append(chip_note)
 
-    rec = optimize(
-        catalog=catalog,
-        mode=req.mode,
-        gameweek=gw,
-        current=current if req.mode != "fresh" else current if current else None,
-        bank=bank,
-        free_transfers=ft,
-        hits_willing=hits_willing,
-        max_transfers=req.max_transfers,
-        horizon_gws=horizon_gws,
-    )
-    rec.fixture_ticker = build_fixture_ticker(rec.squad, fixtures, teams, horizon_gws)
-    rec.notes = notes + rec.notes
-    return rec, notes
+        progress("Solving squad")
+        rec = optimize(
+            catalog=catalog,
+            mode=req.mode,
+            gameweek=gw,
+            current=current if req.mode != "fresh" else current if current else None,
+            bank=bank,
+            free_transfers=ft,
+            hits_willing=hits_willing,
+            max_transfers=req.max_transfers,
+            horizon_gws=horizon_gws,
+        )
+        rec.fixture_ticker = build_fixture_ticker(rec.squad, fixtures, teams, horizon_gws)
+        rec.notes = notes + rec.notes
+        return rec, notes
 
 
 def recommend_from_team_id(
     team_id: int,
     mode: str = "transfers",
-    horizon: int = 3,
+    horizon: int | str = 3,
     profile: str = "balanced",
 ) -> tuple[Recommendation, SquadState, list[str]]:
+    team_id = parse_int(team_id, lo=1, hi=99_999_999)
+    mode = parse_mode(mode)
+    horizon_n = parse_int(horizon, default=3, lo=1, hi=8)
+    profile = parse_profile(profile)
     client = FplClient()
-    catalog, gw, overlay_notes, _, _, _, _ = load_catalog(client, horizon, profile)
+    catalog, gw, overlay_notes, _, _, _, _ = load_catalog(client, horizon_n, profile)
     current_event, nxt = client.current_and_next_event()
     event_id = (current_event or nxt or {"id": 1})["id"]
     entry = client.entry(team_id)
     picks = client.entry_picks(team_id, event_id)
     try:
         history = client.entry_history(team_id)
-    except Exception:
+    except FplError:
         history = None
     squad = squad_from_picks(picks, entry, catalog, history)
-    req = RecommendRequest(squad=squad, mode=mode, horizon=horizon, profile=profile)  # type: ignore[arg-type]
+    req = RecommendRequest(squad=squad, mode=mode, horizon=horizon_n, profile=profile)
     rec, notes = recommend(req, client)
     rec.notes = overlay_notes + notes + rec.notes
     return rec, squad, rec.notes

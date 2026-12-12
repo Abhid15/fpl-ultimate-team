@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 
 import pulp
 
@@ -50,10 +50,12 @@ def select_squad(
     exclude_unavailable: bool = True,
     free_transfers: int = 0,
     penalize_hits: bool = False,
+    must_keep: set[int] | None = None,
 ) -> list[PlayerView] | None:
     """locked maps element_id -> selling_price for currently owned players."""
     locked = locked or {}
     locked_ids = set(locked.keys())
+    must_keep = must_keep or set()
     pool = list(candidates)
     if exclude_unavailable:
         filtered = [
@@ -84,6 +86,11 @@ def select_squad(
         if hits_var is not None:
             obj -= HIT_COST * hits_var
     prob += obj
+
+    for pid in must_keep:
+        if pid not in x:
+            return None
+        prob += x[pid] == 1
 
     for pos, need in SQUAD_COUNTS.items():
         ids = [p.id for p in pool if p.element_type == pos]
@@ -222,6 +229,36 @@ def _maybe_keep_baseline(
     return chosen
 
 
+def align_transfers_by_position(
+    outgoing: list[PlayerView],
+    incoming: list[PlayerView],
+) -> tuple[list[PlayerView], list[PlayerView]]:
+    """Pair OUT→IN like FPL's UI: GK for GK, DEF for DEF, MID for MID, FWD for FWD."""
+    outs: dict[int, list[PlayerView]] = defaultdict(list)
+    ins: dict[int, list[PlayerView]] = defaultdict(list)
+    for player in outgoing:
+        outs[player.element_type].append(player)
+    for player in incoming:
+        ins[player.element_type].append(player)
+    for pos in outs:
+        outs[pos].sort(key=lambda p: (-p.xpts, p.web_name))
+    for pos in ins:
+        ins[pos].sort(key=lambda p: (-p.xpts, p.web_name))
+    aligned_out: list[PlayerView] = []
+    aligned_in: list[PlayerView] = []
+    leftovers_out: list[PlayerView] = []
+    leftovers_in: list[PlayerView] = []
+    for pos in (1, 2, 3, 4):
+        o_list = outs.get(pos, [])
+        i_list = ins.get(pos, [])
+        n = min(len(o_list), len(i_list))
+        aligned_out.extend(o_list[:n])
+        aligned_in.extend(i_list[:n])
+        leftovers_out.extend(o_list[n:])
+        leftovers_in.extend(i_list[n:])
+    return aligned_out + leftovers_out, aligned_in + leftovers_in
+
+
 def build_recommendation(
     mode: str,
     gameweek: int,
@@ -247,6 +284,7 @@ def build_recommendation(
     new_ids = {p.id for p in new_squad}
     t_out = [old_by_id[i] for i in sorted(old_ids - new_ids) if i in old_by_id]
     t_in = [p for p in new_squad if p.id not in old_ids]
+    t_out, t_in = align_transfers_by_position(t_out, t_in)
     n_changes = len(t_out)
     hits = 0 if chip in {"wildcard", "freehit"} or mode in {"fresh", "wildcard", "free_hit"} else max(
         0, n_changes - free_transfers
