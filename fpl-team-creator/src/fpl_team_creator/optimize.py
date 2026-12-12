@@ -1,22 +1,29 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from typing import Callable
 
 import pulp
 
-from fpl_team_creator.model import gw1_captain_score, gw1_xpts, p_start
-from fpl_team_creator.rules import (
-    HIT_COST,
-    MAX_PER_CLUB,
-    SQUAD_COUNTS,
-    STARTING_BUDGET_TENTHS,
-    XI_MAX,
-    XI_MIN,
+from fpl_team_creator import rules
+from fpl_team_creator.model import (
+    gw1_captain_score,
+    gw1_xpts,
+    gw_xpts,
+    is_long_term_absent,
+    p_start,
+    price_nudge,
 )
 from fpl_team_creator.schema import PlayerView, Recommendation
 from fpl_team_creator.validate import validate_squad, validate_xi
 
 TRANSFER_HURDLE = 1.5
+# A banked free transfer is worth something: spending it has to beat a real upgrade.
+FT_BANK_VALUE = 1.0
+GW_DECAY = 0.90
+# Bench almost never comes on. GK2 is worth less than the first outfield sub.
+BENCH_WEIGHT = {1: 0.05, 2: 0.15, 3: 0.15, 4: 0.15}
+ScoreFn = Callable[[PlayerView], float]
 
 
 def sync_optimizer_from_config(cfg) -> None:
@@ -24,21 +31,109 @@ def sync_optimizer_from_config(cfg) -> None:
     TRANSFER_HURDLE = cfg.transfer_hurdle
 
 
+def hit_cost() -> int:
+    """Read at call time. Importing HIT_COST freezes the value from startup."""
+    return int(rules.HIT_COST)
+
+
+def _pulp_major() -> int:
+    try:
+        return int(str(pulp.__version__).split(".", 1)[0])
+    except (TypeError, ValueError):
+        return 2
+
+
+def _add_var(prob: pulp.LpProblem, name: str, kind: str = "Binary", low: int | None = None, up: int | None = None):
+    """PuLP 2/3 take LpVariable(..., cat=). PuLP 4 only creates variables on the problem."""
+    if _pulp_major() >= 4:
+        return prob.add_variable(name, lowBound=low, upBound=up, cat=kind)
+    kwargs: dict = {"cat": kind}
+    if low is not None:
+        kwargs["lowBound"] = low
+    if up is not None:
+        kwargs["upBound"] = up
+    return pulp.LpVariable(name, **kwargs)
+
+
 def _solve_binary(prob: pulp.LpProblem) -> bool:
-    status = prob.solve(pulp.PULP_CBC_CMD(msg=False, timeLimit=20))
-    return pulp.LpStatus[status] == "Optimal"
+    if hasattr(pulp, "PULP_CBC_CMD"):
+        status = prob.solve(pulp.PULP_CBC_CMD(msg=False, timeLimit=25))
+        label = pulp.LpStatus[status] if not isinstance(status, str) else status
+        return label == "Optimal"
+    solver = None
+    for factory in (getattr(pulp, "HiGHS", None), getattr(pulp, "COIN_CMD", None)):
+        if factory is None:
+            continue
+        try:
+            solver = factory(msg=False, timeLimit=25)
+            status = prob.solve(solver)
+        except Exception:
+            continue
+        optimal = getattr(pulp, "LpStatusOptimal", 1)
+        if status == optimal or getattr(status, "status", None) == optimal:
+            return True
+        if str(status).lower().endswith("optimal"):
+            return True
+    return False
+
+
+def _gw_scores(player: PlayerView, n_gw: int) -> list[float]:
+    if player.xpts_horizon:
+        vals = [float(v) for v in player.xpts_horizon[:n_gw]]
+        if len(vals) < n_gw:
+            vals.extend(0.0 for _ in range(n_gw - len(vals)))
+        return vals
+    return [float(player.xpts)] + [0.0] * (n_gw - 1)
+
+
+def _on(var) -> bool:
+    value = pulp.value(var)
+    return value is not None and value > 0.5
 
 
 def _squad_objective_score(squad: list[PlayerView], bench_boost: bool = False, triple: bool = False) -> float:
-    xi, _ = select_xi(squad, bench_boost=bench_boost)
-    cap, _ = pick_captain(xi, triple=triple)
-    if bench_boost:
-        base = sum(p.xpts for p in squad)
-    else:
-        base = sum(p.xpts for p in xi)
-    if triple:
-        return base + 2 * gw1_xpts(cap)
-    return base + gw1_xpts(cap)
+    return project_squad(squad, bench_boost=bench_boost, triple=triple)
+
+
+def project_squad(squad: list[PlayerView], bench_boost: bool = False, triple: bool = False) -> float:
+    """Per-gameweek XI + captain, with the bench down-weighted. Matches the solver."""
+    if not squad:
+        return 0.0
+    n_gw = max((len(p.xpts_horizon) for p in squad if p.xpts_horizon), default=1)
+    total = 0.0
+    for gw in range(n_gw):
+        decay = GW_DECAY ** gw
+        score = lambda p, gw=gw: gw_xpts(p, gw)
+        xi, bench = select_xi(squad, score_of=score)
+        if not xi:
+            continue
+        cap, _ = pick_captain(xi, score_of=score)
+        xi_pts = sum(score(p) for p in xi)
+        if bench_boost and gw == 0:
+            bench_pts = sum(score(p) for p in bench)
+        else:
+            bench_pts = sum(BENCH_WEIGHT.get(p.element_type, 0.15) * score(p) for p in bench)
+        extra = 2.0 if triple and gw == 0 else 1.0
+        total += decay * (xi_pts + bench_pts + extra * score(cap))
+    return total
+
+
+def _shortlist(pool: list[PlayerView], locked_ids: set[int], must_keep: set[int], n_gw: int) -> list[PlayerView]:
+    if len(pool) <= 280:
+        return pool
+    quotas = {1: 28, 2: 80, 3: 80, 4: 50}
+    by_pos: dict[int, list[PlayerView]] = defaultdict(list)
+    for player in pool:
+        by_pos[player.element_type].append(player)
+    keep = set(locked_ids) | set(must_keep)
+    for pos, group in by_pos.items():
+        ranked = sorted(group, key=lambda p: sum(_gw_scores(p, n_gw)), reverse=True)
+        cheap = sorted(group, key=lambda p: (p.now_cost, -sum(_gw_scores(p, n_gw))))
+        for player in ranked[: quotas.get(pos, 40)]:
+            keep.add(player.id)
+        for player in cheap[:14]:
+            keep.add(player.id)
+    return [p for p in pool if p.id in keep]
 
 
 def select_squad(
@@ -51,6 +146,9 @@ def select_squad(
     free_transfers: int = 0,
     penalize_hits: bool = False,
     must_keep: set[int] | None = None,
+    horizon: int = 1,
+    bench_boost: bool = False,
+    triple_captain: bool = False,
 ) -> list[PlayerView] | None:
     """locked maps element_id -> selling_price for currently owned players."""
     locked = locked or {}
@@ -61,110 +159,205 @@ def select_squad(
         filtered = [
             p
             for p in candidates
-            if p.id in locked_ids or (p.status != "u" and p.xpts > 0.05)
+            if p.id in locked_ids or (not is_long_term_absent(p) and p.xpts > 0.05)
         ]
         if filtered:
             pool = filtered
+    n_gw = max(1, horizon)
+    short = _shortlist(pool, locked_ids, must_keep, n_gw)
+    picked = _select_squad_pool(
+        short,
+        budget,
+        locked,
+        max_changes_from,
+        max_changes,
+        free_transfers,
+        penalize_hits,
+        must_keep,
+        n_gw,
+        bench_boost,
+        triple_captain,
+    )
+    if picked is None and len(short) != len(pool):
+        picked = _select_squad_pool(
+            pool,
+            budget,
+            locked,
+            max_changes_from,
+            max_changes,
+            free_transfers,
+            penalize_hits,
+            must_keep,
+            n_gw,
+            bench_boost,
+            triple_captain,
+        )
+    return picked
+
+
+def _select_squad_pool(
+    pool: list[PlayerView],
+    budget: int,
+    locked: dict[int, int],
+    max_changes_from: set[int] | None,
+    max_changes: int | None,
+    free_transfers: int,
+    penalize_hits: bool,
+    must_keep: set[int],
+    n_gw: int,
+    bench_boost: bool,
+    triple_captain: bool,
+) -> list[PlayerView] | None:
+    if not pool:
+        return None
     idx = {p.id: p for p in pool}
-    x = {p.id: pulp.LpVariable(f"p_{p.id}", cat="Binary") for p in pool}
     prob = pulp.LpProblem("fpl_squad", pulp.LpMaximize)
+    x = {p.id: _add_var(prob, f"p_{p.id}", "Binary") for p in pool}
+    scores = {p.id: _gw_scores(p, n_gw) for p in pool}
 
     changes_out = None
     hits_var = None
+    free_used = None
     if max_changes_from is not None and max_changes is not None:
         current_in_pool = [pid for pid in max_changes_from if pid in x]
         missing = len(max_changes_from) - len(current_in_pool)
         changes_out = pulp.lpSum(1 - x[pid] for pid in current_in_pool) + missing
         prob += changes_out <= max_changes
         if penalize_hits:
-            hits_var = pulp.LpVariable("hits", lowBound=0, cat="Integer")
-            prob += hits_var >= changes_out - free_transfers
+            hits_var = _add_var(prob, "hits", "Integer", low=0)
+            free_cap = max(0, min(int(free_transfers), int(rules.MAX_BANKED_TRANSFERS)))
+            free_used = _add_var(prob, "free_used", "Integer", low=0, up=free_cap)
+            prob += hits_var >= changes_out - free_cap
+            prob += hits_var <= changes_out
+            prob += free_used <= changes_out
+            prob += free_used <= free_cap
+            prob += free_used >= changes_out - hits_var
 
-    obj = pulp.lpSum(x[p.id] * p.xpts for p in pool)
+    terms = []
+    for gw in range(n_gw):
+        decay = GW_DECAY ** gw
+        starts = {}
+        caps = {}
+        for player in pool:
+            starts[player.id] = _add_var(prob, f"s_{player.id}_{gw}", "Binary")
+            caps[player.id] = _add_var(prob, f"c_{player.id}_{gw}", "Binary")
+            prob += starts[player.id] <= x[player.id]
+            prob += caps[player.id] <= starts[player.id]
+            xp = scores[player.id][gw]
+            bench_w = 1.0 if bench_boost and gw == 0 else BENCH_WEIGHT.get(player.element_type, 0.15)
+            terms.append(decay * x[player.id] * (bench_w * xp))
+            terms.append(decay * starts[player.id] * ((1.0 - bench_w) * xp))
+            extra = 2.0 if triple_captain and gw == 0 else 1.0
+            terms.append(decay * caps[player.id] * (extra * xp))
+        prob += pulp.lpSum(starts.values()) == 11
+        prob += pulp.lpSum(caps.values()) == 1
+        for pos, mn in rules.XI_MIN.items():
+            ids = [p.id for p in pool if p.element_type == pos]
+            prob += pulp.lpSum(starts[i] for i in ids) >= mn
+            prob += pulp.lpSum(starts[i] for i in ids) <= rules.XI_MAX[pos]
+
     if penalize_hits and changes_out is not None:
-        obj -= TRANSFER_HURDLE * changes_out
+        terms.append(-TRANSFER_HURDLE * changes_out)
         if hits_var is not None:
-            obj -= HIT_COST * hits_var
-    prob += obj
+            # Real hit cost only. Hits are not searched unless the caller allows them.
+            terms.append(-hit_cost() * hits_var)
+        if free_used is not None:
+            bankable = max(0, min(int(free_transfers), int(rules.MAX_BANKED_TRANSFERS)))
+            terms.append(FT_BANK_VALUE * (bankable - free_used))
+    for player in pool:
+        nudge = price_nudge(player)
+        if nudge:
+            terms.append(x[player.id] * nudge)
+    prob += pulp.lpSum(terms) if terms else 0
 
     for pid in must_keep:
         if pid not in x:
             return None
         prob += x[pid] == 1
 
-    for pos, need in SQUAD_COUNTS.items():
+    for pos, need in rules.SQUAD_COUNTS.items():
         ids = [p.id for p in pool if p.element_type == pos]
+        if len(ids) < need:
+            return None
         prob += pulp.lpSum(x[i] for i in ids) == need
 
     teams = {p.team_id for p in pool}
     for team in teams:
         ids = [p.id for p in pool if p.team_id == team]
-        prob += pulp.lpSum(x[i] for i in ids) <= MAX_PER_CLUB
+        prob += pulp.lpSum(x[i] for i in ids) <= rules.MAX_PER_CLUB
 
     buy_cost = []
-    for p in pool:
-        if p.id in locked:
-            buy_cost.append(x[p.id] * 0)
+    for player in pool:
+        if player.id in locked:
+            buy_cost.append(x[player.id] * 0)
         else:
-            buy_cost.append(x[p.id] * p.now_cost)
+            buy_cost.append(x[player.id] * player.now_cost)
     sold_value = pulp.lpSum((1 - x[pid]) * locked[pid] for pid in locked if pid in x)
     forced_sold = sum(sp for pid, sp in locked.items() if pid not in x)
     prob += pulp.lpSum(buy_cost) <= budget + sold_value + forced_sold
 
     if not _solve_binary(prob):
         return None
-    picked = [idx[pid] for pid, var in x.items() if pulp.value(var) and pulp.value(var) > 0.5]
+    picked = [idx[pid] for pid, var in x.items() if _on(var)]
+    if len(picked) != 15:
+        return None
     return picked
 
 
-def select_xi(squad: list[PlayerView], bench_boost: bool = False) -> tuple[list[PlayerView], list[PlayerView]]:
+def select_xi(
+    squad: list[PlayerView],
+    bench_boost: bool = False,
+    score_of: ScoreFn | None = None,
+) -> tuple[list[PlayerView], list[PlayerView]]:
+    score_of = score_of or (lambda p: p.xpts)
     if bench_boost:
-        repaired = _xi_ilp(squad)
+        repaired = _xi_ilp(squad, score_of)
         if repaired:
             xi = repaired
         else:
-            gk = [p for p in squad if p.element_type == 1]
-            outfield = [p for p in squad if p.element_type != 1]
-            starter_gk = max(gk, key=lambda p: p.xpts)
-            xi = [starter_gk] + sorted(outfield, key=lambda p: p.xpts, reverse=True)[:10]
+            xi = _xi_greedy(squad, score_of)
         bench = [p for p in squad if p not in xi]
         return xi, _order_bench(xi, bench)
 
-    xi = _xi_ilp(squad)
+    xi = _xi_ilp(squad, score_of)
     if not xi:
-        xi = _xi_greedy(squad)
+        xi = _xi_greedy(squad, score_of)
     bench = [p for p in squad if p.id not in {s.id for s in xi}]
     return xi, _order_bench(xi, bench)
 
 
-def _xi_ilp(squad: list[PlayerView]) -> list[PlayerView] | None:
-    x = {p.id: pulp.LpVariable(f"xi_{p.id}", cat="Binary") for p in squad}
+def _xi_ilp(squad: list[PlayerView], score_of: ScoreFn) -> list[PlayerView] | None:
+    if len(squad) < 11:
+        return None
     prob = pulp.LpProblem("fpl_xi", pulp.LpMaximize)
-    prob += pulp.lpSum(x[p.id] * p.xpts for p in squad)
+    x = {p.id: _add_var(prob, f"xi_{p.id}", "Binary") for p in squad}
+    prob += pulp.lpSum(x[p.id] * float(score_of(p)) for p in squad)
     prob += pulp.lpSum(x.values()) == 11
-    for pos, mn in XI_MIN.items():
+    for pos, mn in rules.XI_MIN.items():
         ids = [p.id for p in squad if p.element_type == pos]
-        mx = XI_MAX[pos]
         prob += pulp.lpSum(x[i] for i in ids) >= mn
-        prob += pulp.lpSum(x[i] for i in ids) <= mx
+        prob += pulp.lpSum(x[i] for i in ids) <= rules.XI_MAX[pos]
     if not _solve_binary(prob):
         return None
-    return [p for p in squad if pulp.value(x[p.id]) and pulp.value(x[p.id]) > 0.5]
+    return [p for p in squad if _on(x[p.id])]
 
 
-def _xi_greedy(squad: list[PlayerView]) -> list[PlayerView]:
+def _xi_greedy(squad: list[PlayerView], score_of: ScoreFn | None = None) -> list[PlayerView]:
+    score_of = score_of or (lambda p: p.xpts)
     by_pos: dict[int, list[PlayerView]] = {1: [], 2: [], 3: [], 4: []}
-    for p in sorted(squad, key=lambda q: q.xpts, reverse=True):
-        by_pos[p.element_type].append(p)
+    for player in sorted(squad, key=score_of, reverse=True):
+        by_pos[player.element_type].append(player)
+    if not by_pos[1]:
+        return []
     xi = [by_pos[1][0]] + by_pos[2][:3] + by_pos[3][:2] + by_pos[4][:1]
     remaining = [p for p in squad if p not in xi]
-    remaining.sort(key=lambda p: p.xpts, reverse=True)
-    for p in remaining:
+    remaining.sort(key=score_of, reverse=True)
+    for player in remaining:
         if len(xi) >= 11:
             break
         counts = Counter(q.element_type for q in xi)
-        if counts[p.element_type] < XI_MAX[p.element_type]:
-            xi.append(p)
+        if counts[player.element_type] < rules.XI_MAX[player.element_type]:
+            xi.append(player)
     return xi[:11]
 
 
@@ -184,10 +377,19 @@ def _order_bench(xi: list[PlayerView], bench: list[PlayerView]) -> list[PlayerVi
     return gk + out
 
 
-def pick_captain(xi: list[PlayerView], triple: bool = False) -> tuple[PlayerView, PlayerView]:
-    cap = max(xi, key=gw1_captain_score)
+def pick_captain(
+    xi: list[PlayerView],
+    triple: bool = False,
+    score_of: ScoreFn | None = None,
+) -> tuple[PlayerView, PlayerView]:
+    score_of = score_of or gw1_xpts
+
+    def key(player: PlayerView) -> float:
+        return float(score_of(player)) * p_start(player)
+
+    cap = max(xi, key=key)
     vice_candidates = [p for p in xi if p.id != cap.id]
-    vice = max(vice_candidates, key=gw1_captain_score) if vice_candidates else cap
+    vice = max(vice_candidates, key=key) if vice_candidates else cap
     return cap, vice
 
 
@@ -223,7 +425,10 @@ def _maybe_keep_baseline(
     hits = max(0, n_out - free_transfers)
     base_score = _squad_objective_score(baseline)
     new_score = _squad_objective_score(chosen)
-    hurdle = TRANSFER_HURDLE * min(n_out, free_transfers) + hits * HIT_COST
+    hurdle = TRANSFER_HURDLE * min(n_out, free_transfers) + hits * hit_cost()
+    # Keeping the free transfer has a small value of its own.
+    if n_out <= free_transfers:
+        hurdle += FT_BANK_VALUE * n_out
     if new_score - base_score < hurdle:
         return baseline
     return chosen
@@ -276,7 +481,7 @@ def build_recommendation(
     errors = validate_squad(new_squad)
     if errors:
         raise ValueError("; ".join(errors))
-    xi, bench = select_xi(new_squad, bench_boost=chip == "bboost")
+    xi, bench = select_xi(new_squad, bench_boost=chip == "bboost", score_of=gw1_xpts)
     xi_err = validate_xi(xi)
     if xi_err:
         raise ValueError("; ".join(xi_err))
@@ -306,7 +511,8 @@ def build_recommendation(
     )[:3]
     notes = []
     if hits:
-        notes.append(f"{hits} hit(s) = -{hits * HIT_COST} pts this GW; need ~{hits * HIT_COST + 2:.0f}+ xPts edge.")
+        cost = hit_cost()
+        notes.append(f"{hits} hit(s) = -{hits * cost} pts this GW; need ~{hits * cost + 2:.0f}+ xPts edge.")
     if baseline_xpts is not None and abs(xpts - baseline_xpts) < 0.5 and not t_in:
         notes.append("Holding squad — projected edge is below the transfer hurdle.")
     if errors:
@@ -353,16 +559,24 @@ def optimize(
     old_ids = set(locked)
     old_by_id = {p.id: p for p, _ in current}
     horizon_gws = horizon_gws or [gameweek]
+    free_transfers = max(0, min(int(free_transfers), int(rules.MAX_BANKED_TRANSFERS)))
+    horizon_n = 1 if mode == "free_hit" else max(1, len(horizon_gws))
 
     baseline_xpts = None
     if current:
         baseline_xpts = _squad_objective_score([p for p, _ in current])
 
     if mode in {"fresh", "wildcard"}:
-        budget = STARTING_BUDGET_TENTHS if mode == "fresh" and not current else bank
-        picked = select_squad(catalog, budget, locked=locked if current else None, exclude_unavailable=True)
+        budget = rules.STARTING_BUDGET_TENTHS if mode == "fresh" and not current else bank
+        picked = select_squad(
+            catalog,
+            budget,
+            locked=locked if current else None,
+            exclude_unavailable=True,
+            horizon=horizon_n,
+        )
         if not picked:
-            raise RuntimeError("Could not build a legal squad (CBC infeasible).")
+            raise RuntimeError("Could not build a legal squad (solver infeasible).")
         chip = "wildcard" if mode == "wildcard" else None
         return build_recommendation(
             mode,
@@ -375,12 +589,18 @@ def optimize(
             free_transfers,
             chip,
             baseline_xpts=baseline_xpts,
-            horizon_gws=horizon_gws,
+            horizon_gws=horizon_gws[:horizon_n],
         )
 
     if mode == "free_hit":
         budget = bank
-        picked = select_squad(catalog, budget, locked=locked, exclude_unavailable=True)
+        picked = select_squad(
+            catalog,
+            budget,
+            locked=locked,
+            exclude_unavailable=True,
+            horizon=1,
+        )
         if not picked:
             raise RuntimeError("Could not build a Free Hit squad.")
         return build_recommendation(
@@ -394,7 +614,7 @@ def optimize(
             free_transfers,
             "freehit",
             baseline_xpts=baseline_xpts,
-            horizon_gws=horizon_gws,
+            horizon_gws=horizon_gws[:1],
         )
 
     if mode == "triple_captain":
@@ -414,7 +634,12 @@ def optimize(
         )
 
     if mode == "bench_boost":
-        k = max_transfers if max_transfers is not None else free_transfers + hits_willing
+        allow_hits = hits_willing > 0 or (
+            max_transfers is not None and max_transfers > free_transfers
+        )
+        k = free_transfers if not allow_hits else (
+            max_transfers if max_transfers is not None else free_transfers + hits_willing
+        )
         picked = select_squad(
             catalog,
             bank,
@@ -423,6 +648,8 @@ def optimize(
             max_changes=k,
             free_transfers=free_transfers,
             penalize_hits=True,
+            horizon=horizon_n,
+            bench_boost=True,
         ) or [p for p, _ in current]
         picked = _maybe_keep_baseline(picked, current, old_ids, free_transfers)
         return build_recommendation(
@@ -439,7 +666,13 @@ def optimize(
             horizon_gws=horizon_gws,
         )
 
-    k = max_transfers if max_transfers is not None else free_transfers + hits_willing
+    # Hits are off unless the squad or CLI asks for them.
+    allow_hits = hits_willing > 0 or (
+        max_transfers is not None and max_transfers > free_transfers
+    )
+    k = free_transfers
+    if allow_hits:
+        k = max_transfers if max_transfers is not None else free_transfers + hits_willing
     no_hit = select_squad(
         catalog,
         bank,
@@ -448,16 +681,20 @@ def optimize(
         max_changes=free_transfers,
         free_transfers=free_transfers,
         penalize_hits=True,
+        horizon=horizon_n,
     )
-    with_hits = select_squad(
-        catalog,
-        bank,
-        locked=locked,
-        max_changes_from=old_ids,
-        max_changes=k,
-        free_transfers=free_transfers,
-        penalize_hits=True,
-    )
+    with_hits = None
+    if allow_hits and k > free_transfers:
+        with_hits = select_squad(
+            catalog,
+            bank,
+            locked=locked,
+            max_changes_from=old_ids,
+            max_changes=k,
+            free_transfers=free_transfers,
+            penalize_hits=True,
+            horizon=horizon_n,
+        )
     chosen = with_hits or no_hit
     chosen = _maybe_keep_baseline(chosen, current, old_ids, free_transfers) if chosen else None
     chosen = chosen or [p for p, _ in current]

@@ -83,7 +83,7 @@ Pytest covers validation, CLI errors, mocked FPL HTTP, and the optimizer. Agent 
 </tr>
 </table>
 
-> **Reminder:** First-half chips expire after **GW19**. One chip per gameweek. Choose wisely — or let the optimizer choose for you.
+> **Reminder:** First-half chips expire after **GW19**. One chip per gameweek. Hits are off unless you ask. `chips` compares Bench Boost, Triple Captain, Free Hit and Wildcard over the next gameweeks.
 
 ---
 

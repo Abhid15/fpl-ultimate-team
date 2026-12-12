@@ -100,41 +100,162 @@ def resolve_selling(item: SquadPlayerIn, player: PlayerView) -> int:
     return selling_price(player.now_cost, purchase)
 
 
+def infer_free_transfers(
+    history: dict | None,
+    next_event: int,
+    max_banked: int = 5,
+) -> tuple[int, str]:
+    """FT for the upcoming gameweek from public history. Caps at the season bank limit."""
+    rows = (history or {}).get("current") or []
+    if not rows:
+        return 1, "Free transfers assumed to be 1 (public history had no gameweeks)."
+    chip_events: dict[int, set[str]] = {}
+    for chip in (history or {}).get("chips") or []:
+        chip_events.setdefault(int(chip.get("event") or 0), set()).add(str(chip.get("name") or ""))
+    free = 1
+    for row in sorted(rows, key=lambda item: int(item.get("event") or 0)):
+        event = int(row.get("event") or 0)
+        if event >= next_event:
+            break
+        names = chip_events.get(event, set())
+        if "wildcard" in names or "freehit" in names:
+            made = 0
+        else:
+            made = int(row.get("event_transfers") or 0)
+        free = min(max_banked, max(0, free - made) + 1)
+    free = max(0, min(max_banked, free))
+    return free, f"Free transfers inferred as {free} from public entry history (banked up to {max_banked})."
+
+
+def purchase_costs(transfers: list[dict] | None) -> dict[int, int]:
+    """Last buy price per element from /entry/{id}/transfers/."""
+    costs: dict[int, int] = {}
+    ordered = sorted(
+        transfers or [],
+        key=lambda item: (int(item.get("event") or 0), str(item.get("time") or "")),
+    )
+    for transfer in ordered:
+        element = transfer.get("element_in")
+        cost = transfer.get("element_in_cost")
+        if element is None or cost is None:
+            continue
+        costs[int(element)] = int(cost)
+    return costs
+
+
+def bank_after_open_transfers(
+    entry_payload: dict,
+    transfers: list[dict] | None,
+    next_event: int,
+) -> tuple[int, str]:
+    bank = int(entry_payload.get("last_deadline_bank") or 0)
+    delta = 0
+    count = 0
+    for transfer in transfers or []:
+        if int(transfer.get("event") or 0) != next_event:
+            continue
+        delta += int(transfer.get("element_out_cost") or 0) - int(transfer.get("element_in_cost") or 0)
+        count += 1
+    if count:
+        return bank + delta, f"Bank adjusted for {count} transfer(s) already made for GW{next_event}."
+    return bank, "Bank is the last deadline bank."
+
+
+def chips_for_gameweek(
+    history: dict | None,
+    gameweek: int,
+    *,
+    half_last_gw: int = 19,
+    half_second_gw: int = 20,
+) -> tuple[ChipState, str]:
+    """Chips still available in the current half. A FH in the last H1 week blocks H2 week 1."""
+    plays = (history or {}).get("chips") or []
+    half = "first" if gameweek <= half_last_gw else "second"
+    if half == "first":
+        relevant = [chip for chip in plays if int(chip.get("event") or 0) <= half_last_gw]
+    else:
+        relevant = [chip for chip in plays if int(chip.get("event") or 0) >= half_second_gw]
+    used = {str(chip.get("name") or "") for chip in relevant}
+    fh_events = {int(chip.get("event") or 0) for chip in plays if chip.get("name") == "freehit"}
+    blocked: list[int] = []
+    if half_last_gw in fh_events:
+        blocked.append(half_second_gw)
+    state = ChipState(
+        wildcard="wildcard" not in used,
+        free_hit="freehit" not in used,
+        bench_boost="bboost" not in used,
+        triple_captain="3xc" not in used,
+        half=half,
+        free_hit_blocked_gws=blocked,
+    )
+    used_label = ", ".join(sorted(name for name in used if name)) or "none"
+    note = f"Chips for the {half} half from public history; already used: {used_label}."
+    if blocked:
+        note += f" Free Hit cannot be played in GW{blocked[0]}."
+    return state, note
+
+
 def squad_from_picks(
     picks_payload: dict,
     entry_payload: dict,
     catalog: list[PlayerView],
     history_payload: dict | None = None,
-) -> SquadState:
+    transfers: list[dict] | None = None,
+    next_event: int | None = None,
+    half_last_gw: int = 19,
+    half_second_gw: int = 20,
+) -> tuple[SquadState, list[str]]:
     by_id = {p.id: p for p in catalog}
+    bought = purchase_costs(transfers)
     players: list[SquadPlayerIn] = []
     for pick in picks_payload.get("picks") or []:
         el = by_id.get(pick["element"])
         if not el:
             continue
+        selling = pick.get("selling_price")
+        purchase = pick.get("purchase_price")
+        if selling is None and el.id in bought:
+            purchase = bought[el.id]
+            selling = selling_price(el.now_cost, purchase)
         players.append(
             SquadPlayerIn(
                 name=el.web_name,
                 team=el.team_short,
                 element_id=el.id,
-                selling_price=pick.get("selling_price"),
+                purchase_cost=purchase if isinstance(purchase, int) else None,
+                selling_price=selling if isinstance(selling, int) else None,
                 is_captain=bool(pick.get("is_captain")),
                 is_vice_captain=bool(pick.get("is_vice_captain")),
                 position_on_pitch=pick.get("position"),
             )
         )
-    chips = ChipState()
-    chip_plays = (history_payload or {}).get("chips") or []
-    used = {c.get("name") for c in chip_plays}
-    chips.wildcard = "wildcard" not in used
-    chips.free_hit = "freehit" not in used
-    chips.bench_boost = "bboost" not in used
-    chips.triple_captain = "3xc" not in used
-    bank = int(entry_payload.get("last_deadline_bank") or 0)
-    return SquadState(
+    event = next_event or 1
+    notes: list[str] = []
+    if history_payload is not None:
+        chips, chip_note = chips_for_gameweek(
+            history_payload,
+            event,
+            half_last_gw=half_last_gw,
+            half_second_gw=half_second_gw,
+        )
+        free, ft_note = infer_free_transfers(history_payload, event)
+        notes.extend([ft_note, chip_note])
+    else:
+        chips = ChipState()
+        free = 1
+        notes.append("Free transfers assumed to be 1 (no entry history).")
+    if transfers is not None and next_event is not None:
+        bank, bank_note = bank_after_open_transfers(entry_payload, transfers, next_event)
+        notes.append(bank_note)
+    else:
+        bank = int(entry_payload.get("last_deadline_bank") or 0)
+        notes.append("Bank is the last deadline bank.")
+    squad = SquadState(
         bank=bank,
         players=players,
-        free_transfers=1,
+        free_transfers=free,
+        hits_willing=0,
         chips=chips,
         team_id=entry_payload.get("id"),
     )
+    return squad, notes
