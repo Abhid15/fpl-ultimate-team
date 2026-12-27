@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +27,7 @@ class FplClient:
         self.cache_dir = cache_dir or CACHE_DIR
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.ttl = ttl
+        self.warnings: list[str] = []
         self._bootstrap: dict[str, Any] | None = None
         self._fixtures: list[dict[str, Any]] | None = None
 
@@ -36,10 +38,10 @@ class FplClient:
         path = self._cache_path(name)
         if not path.exists():
             return None
-        age = time.time() - path.stat().st_mtime
-        limit = ttl if ttl is not None else self.ttl
-        if age > limit:
-            return None
+        if ttl is not None:
+            age = time.time() - path.stat().st_mtime
+            if age > ttl:
+                return None
         return json.loads(path.read_text(encoding="utf-8"))
 
     def _ttl_for(self, cache_name: str) -> int:
@@ -64,7 +66,42 @@ class FplClient:
 
     def _write_cache(self, name: str, payload: Any) -> None:
         path = self._cache_path(name)
-        path.write_text(json.dumps(payload), encoding="utf-8")
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _fetch_once(self, path: str) -> Any:
+        url = f"{BASE}{path}"
+        try:
+            with httpx.Client(headers=HEADERS, timeout=30.0, follow_redirects=True) as client:
+                response = client.get(url)
+                response.raise_for_status()
+                return response.json()
+        except httpx.TimeoutException as exc:
+            raise FplError(
+                "The official FPL API timed out.",
+                code="api_timeout",
+                hint="Wait a minute and run `python -m fpl_team_creator refresh`.",
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status == 404:
+                raise FplError(
+                    "FPL returned 404 for that request.",
+                    code="api_not_found",
+                    hint="If you passed a Team ID, check it is a public numeric entry ID — not a password or someone else's URL.",
+                ) from exc
+            raise FplError(
+                f"FPL API returned HTTP {status}.",
+                code="api_http",
+                hint="Try `python -m fpl_team_creator refresh`. If it keeps failing, FPL may be down.",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise FplError(
+                "Could not reach fantasy.premierleague.com.",
+                code="api_network",
+                hint="Check your internet connection, then retry refresh.",
+            ) from exc
 
     def get_json(self, path: str, cache_name: str | None = None, ttl: int | None = None) -> Any:
         effective_ttl = ttl if ttl is not None else (self._ttl_for(cache_name) if cache_name else self.ttl)
@@ -72,38 +109,29 @@ class FplClient:
             cached = self._read_cache(cache_name, effective_ttl)
             if cached is not None:
                 return cached
-        url = f"{BASE}{path}"
-        with span("fpl_api", path=path, cache=cache_name):
+        last_error: FplError | None = None
+        data = None
+        for attempt in range(3):
             try:
-                with httpx.Client(headers=HEADERS, timeout=30.0, follow_redirects=True) as client:
-                    response = client.get(url)
-                    response.raise_for_status()
-                    data = response.json()
-            except httpx.TimeoutException as exc:
-                raise FplError(
-                    "The official FPL API timed out.",
-                    code="api_timeout",
-                    hint="Wait a minute and run `python -m fpl_team_creator refresh`.",
-                ) from exc
-            except httpx.HTTPStatusError as exc:
-                status = exc.response.status_code
-                if status == 404:
-                    raise FplError(
-                        "FPL returned 404 for that request.",
-                        code="api_not_found",
-                        hint="If you passed a Team ID, check it is a public numeric entry ID — not a password or someone else's URL.",
-                    ) from exc
-                raise FplError(
-                    f"FPL API returned HTTP {status}.",
-                    code="api_http",
-                    hint="Try `python -m fpl_team_creator refresh`. If it keeps failing, FPL may be down.",
-                ) from exc
-            except httpx.HTTPError as exc:
-                raise FplError(
-                    "Could not reach fantasy.premierleague.com.",
-                    code="api_network",
-                    hint="Check your internet connection, then retry refresh.",
-                ) from exc
+                with span("fpl_api", path=path, cache=cache_name, attempt=attempt + 1):
+                    data = self._fetch_once(path)
+                last_error = None
+                break
+            except FplError as exc:
+                last_error = exc
+                if exc.code == "api_not_found" or attempt == 2:
+                    break
+                time.sleep(0.25 * (2 ** attempt))
+        if data is None:
+            if cache_name:
+                stale = self._read_cache(cache_name, ttl=None)
+                if stale is not None:
+                    message = f"FPL API failed; using stale cache for {cache_name}."
+                    self.warnings.append(message)
+                    return stale
+            if last_error is not None:
+                raise last_error
+            raise FplError("FPL API request failed.", code="api_network")
         if cache_name:
             self._write_cache(cache_name, data)
         return data
@@ -148,6 +176,10 @@ class FplClient:
 
     def entry_history(self, team_id: int) -> dict[str, Any]:
         return self.get_json(f"/entry/{team_id}/history/", None)
+
+    def entry_transfers(self, team_id: int) -> list[dict[str, Any]]:
+        data = self.get_json(f"/entry/{team_id}/transfers/", None)
+        return data if isinstance(data, list) else []
 
     def current_and_next_event(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         events = self.bootstrap().get("events") or []

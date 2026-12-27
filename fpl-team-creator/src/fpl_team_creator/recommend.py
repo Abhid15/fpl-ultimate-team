@@ -3,7 +3,7 @@ from __future__ import annotations
 from fpl_team_creator.coerce import parse_int, parse_mode, parse_profile
 from fpl_team_creator.errors import FplError
 from fpl_team_creator.fetch import FplClient
-from fpl_team_creator.model import gw1_xpts, score_players
+from fpl_team_creator.model import gw1_xpts, is_long_term_absent, price_nudge, score_players
 from fpl_team_creator.optimize import optimize
 from fpl_team_creator.overlay import apply_api_football_injuries
 from fpl_team_creator.parse import match_players, resolve_selling, squad_from_picks
@@ -26,11 +26,58 @@ def load_catalog(client: FplClient, horizon: int, profile: str, use_overlay: boo
         next_event = nxt["id"]
     horizon_gws = list(range(next_event, next_event + horizon))
     players = client.players()
-    notes = []
+    notes = list(getattr(client, "warnings", []) or [])
     if use_overlay:
         notes.extend(apply_api_football_injuries(players))
-    score_players(players, fixtures, next_event, horizon, profile, teams=teams)  # type: ignore[arg-type]
+    score_players(players, fixtures, next_event, horizon, profile, teams=teams, warnings=notes)  # type: ignore[arg-type]
+    for note in notes:
+        if "strengths are 0" in note:
+            progress(note)
+            break
     return players, next_event, notes, bootstrap, fixtures, teams, horizon_gws
+
+
+def resolve_horizon(mode: str, horizon: int) -> tuple[int, str | None]:
+    """Free Hit is one gameweek. Wildcard looks further than a normal transfer."""
+    if mode == "free_hit":
+        if horizon != 1:
+            return 1, "Free Hit is optimised for one Gameweek."
+        return 1, None
+    if mode == "wildcard":
+        longer = min(8, max(int(horizon), 6))
+        if longer != int(horizon):
+            return longer, f"Wildcard horizon set to {longer} Gameweeks."
+        return longer, None
+    return int(horizon), None
+
+
+def sanity_notes(rec: Recommendation) -> list[str]:
+    """Red flags the chat should not hide: injuries, rotation, price moves."""
+    notes: list[str] = []
+    seen: set[str] = set()
+
+    def add(text: str) -> None:
+        if text not in seen:
+            seen.add(text)
+            notes.append(text)
+
+    for player in rec.transfers_in:
+        if is_long_term_absent(player) or "unknown return" in (player.news or "").lower():
+            add(f"{player.web_name} is a long-term injury ({player.news or player.status}).")
+        elif player.p_start < 0.35:
+            add(f"{player.web_name} has a low start rate ({player.p_start:.0%}).")
+        if price_nudge(player) <= -0.2:
+            add(f"{player.web_name} is projected to fall in price.")
+    for player in rec.xi:
+        if player.status in {"i", "d", "s"} and (player.chance_next is None or player.chance_next < 75):
+            detail = player.news or player.status
+            add(f"{player.web_name} is in the XI but flagged ({detail}).")
+        elif player.p_start < 0.4:
+            add(f"{player.web_name} is in the XI with a low start rate ({player.p_start:.0%}).")
+    for player in rec.transfers_out:
+        if price_nudge(player) >= 0.2:
+            add(f"{player.web_name} is projected to rise; selling them gives up that price.")
+    return notes
 
 
 def resolve_current(
@@ -45,12 +92,15 @@ def resolve_current(
 def recommend(req: RecommendRequest, client: FplClient | None = None) -> tuple[Recommendation, list[str]]:
     req = RecommendRequest.model_validate(req) if not isinstance(req, RecommendRequest) else req
     client = client or FplClient()
+    horizon, horizon_note = resolve_horizon(req.mode, req.horizon)
     progress("Loading FPL catalog and fixtures")
-    with span("recommend", mode=req.mode, horizon=req.horizon):
+    with span("recommend", mode=req.mode, horizon=horizon):
         catalog, gw, overlay_notes, _, fixtures, teams, horizon_gws = load_catalog(
-            client, req.horizon, req.profile
+            client, horizon, req.profile
         )
         notes = list(overlay_notes)
+        if horizon_note:
+            notes.append(horizon_note)
         current: list[tuple[PlayerView, int]] = []
         bank = 1000
         ft = req.squad.free_transfers if req.squad else 1
@@ -88,8 +138,42 @@ def recommend(req: RecommendRequest, client: FplClient | None = None) -> tuple[R
             horizon_gws=horizon_gws,
         )
         rec.fixture_ticker = build_fixture_ticker(rec.squad, fixtures, teams, horizon_gws)
-        rec.notes = notes + rec.notes
+        rec.notes = notes + rec.notes + sanity_notes(rec)
         return rec, notes
+
+
+def entry_squad(team_id: int, client: FplClient | None = None) -> tuple[SquadState, list[str]]:
+    """Public entry → squad, using history for FT/chips and transfers for buy prices."""
+    team_id = parse_int(team_id, lo=1, hi=99_999_999)
+    client = client or FplClient()
+    current_event, nxt = client.current_and_next_event()
+    next_id = (nxt or current_event or {"id": 1})["id"]
+    event_id = (current_event or nxt or {"id": 1})["id"]
+    entry = client.entry(team_id)
+    try:
+        picks = client.entry_picks(team_id, event_id)
+    except FplError:
+        picks = client.entry_picks(team_id, max(1, event_id - 1))
+    try:
+        history = client.entry_history(team_id)
+    except FplError:
+        history = None
+    try:
+        transfers = client.entry_transfers(team_id)
+    except FplError:
+        transfers = []
+    cfg = get_config()
+    squad, assumptions = squad_from_picks(
+        picks,
+        entry,
+        client.players(),
+        history,
+        transfers=transfers,
+        next_event=next_id,
+        half_last_gw=cfg.chip_half_last_gw,
+        half_second_gw=cfg.chip_half_second_start_gw,
+    )
+    return squad, assumptions
 
 
 def recommend_from_team_id(
@@ -98,24 +182,14 @@ def recommend_from_team_id(
     horizon: int | str = 3,
     profile: str = "balanced",
 ) -> tuple[Recommendation, SquadState, list[str]]:
-    team_id = parse_int(team_id, lo=1, hi=99_999_999)
     mode = parse_mode(mode)
     horizon_n = parse_int(horizon, default=3, lo=1, hi=8)
     profile = parse_profile(profile)
     client = FplClient()
-    catalog, gw, overlay_notes, _, _, _, _ = load_catalog(client, horizon_n, profile)
-    current_event, nxt = client.current_and_next_event()
-    event_id = (current_event or nxt or {"id": 1})["id"]
-    entry = client.entry(team_id)
-    picks = client.entry_picks(team_id, event_id)
-    try:
-        history = client.entry_history(team_id)
-    except FplError:
-        history = None
-    squad = squad_from_picks(picks, entry, catalog, history)
+    squad, assumptions = entry_squad(team_id, client)
     req = RecommendRequest(squad=squad, mode=mode, horizon=horizon_n, profile=profile)
     rec, notes = recommend(req, client)
-    rec.notes = overlay_notes + notes + rec.notes
+    rec.notes = assumptions + [note for note in rec.notes if note not in assumptions]
     return rec, squad, rec.notes
 
 
@@ -156,8 +230,9 @@ def report_sections(rec: Recommendation) -> list[tuple[str, list[str]]]:
         ),
     ]
     if rec.hits:
+        hit = get_config().hit_cost
         what.append(
-            f"This plan takes {rec.hits} hit(s), which costs {rec.hits * 4} points this Gameweek. "
+            f"This plan takes {rec.hits} hit(s), which costs {rec.hits * hit} points this Gameweek. "
             "Only confirm the extra transfers if you are happy paying that."
         )
     elif rec.xpts_no_hit is not None:

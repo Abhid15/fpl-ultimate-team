@@ -38,6 +38,8 @@ class ChipState(BaseModel):
     bench_boost: bool = True
     triple_captain: bool = True
     half: Literal["first", "second"] = "first"
+    # Gameweeks where Free Hit exists but cannot be played (FH19 blocks FH20).
+    free_hit_blocked_gws: list[int] = Field(default_factory=list)
 
     @field_validator("wildcard", "free_hit", "bench_boost", "triple_captain", mode="before")
     @classmethod
@@ -207,6 +209,7 @@ class PlayerView:
     penalties_order: int | None = None
     direct_freekicks_order: int | None = None
     corners_order: int | None = None
+    team_matches: int = 0
     p_start: float = 1.0
     xpts: float = 0.0
     xpts_horizon: list[float] = field(default_factory=list)

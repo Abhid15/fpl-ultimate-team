@@ -1,15 +1,11 @@
 import json
-from pathlib import Path
 
+from mini_bootstrap import mini_bootstrap
 from fpl_team_creator.season_config import from_bootstrap, init_season_config, reset_config
 
 
 def _bootstrap_fixture() -> dict:
-    return json.loads(
-        Path(__file__).resolve().parents[1].joinpath("data/cache/bootstrap-static.json").read_text(
-            encoding="utf-8"
-        )
-    )
+    return mini_bootstrap()
 
 
 def test_from_bootstrap_reads_season_and_chips():
