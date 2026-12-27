@@ -10,6 +10,8 @@ Python 3.9+. From `fpl-team-creator/`:
 pip install -e .
 ```
 
+That install includes Jinja2, which the HTML report needs.
+
 `pip install -r requirements.txt` also works. PuLP is pinned to `>=2.8,<4` because 4.x dropped the bundled CBC solver and the old `LpVariable(..., cat=)` constructor. The code still calls `add_variable` on 4.x if that is what is installed and a solver is present.
 
 The package is a `src` layout. Either install it, or run:

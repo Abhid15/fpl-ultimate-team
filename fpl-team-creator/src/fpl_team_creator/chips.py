@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Any
 
-from fpl_team_creator.model import gw_xpts
+from fpl_team_creator.model import attach_goal_rates, clean_sheet_probability, gw_xpts
 from fpl_team_creator.optimize import GW_DECAY, select_xi
 from fpl_team_creator.schema import ChipState, PlayerView
 from fpl_team_creator.season_config import SeasonConfig, get_config
@@ -63,11 +63,58 @@ def scan_fixture_weeks(
     return weeks
 
 
+def _fixture_label(player: PlayerView, fixtures: list[dict], gameweek: int, teams: dict[int, dict]) -> tuple[str, dict | None, bool]:
+    for fixture in fixtures:
+        if fixture.get("event") != gameweek or fixture.get("finished"):
+            continue
+        if fixture.get("team_h") == player.team_id:
+            opp = teams.get(fixture.get("team_a") or -1) or {}
+            return f"H {opp.get('short_name') or fixture.get('team_a')}", fixture, True
+        if fixture.get("team_a") == player.team_id:
+            opp = teams.get(fixture.get("team_h") or -1) or {}
+            return f"A {opp.get('short_name') or fixture.get('team_h')}", fixture, False
+    return "blank", None, False
+
+
+def _bench_breakdown(
+    bench: list[PlayerView],
+    gameweek: int,
+    fixtures: list[dict],
+    teams: dict[int, dict],
+    score,
+) -> list[dict[str, Any]]:
+    rows = []
+    for player in bench:
+        label, fixture, home = _fixture_label(player, fixtures, gameweek, teams)
+        own = teams.get(player.team_id)
+        opp_id = None
+        if fixture is not None:
+            opp_id = fixture.get("team_a") if home else fixture.get("team_h")
+        opp = teams.get(opp_id or -1) if opp_id else None
+        cs = None
+        if fixture is not None and player.element_type in (1, 2):
+            cs = round(clean_sheet_probability(own, opp, home, fixture), 3)
+        rows.append(
+            {
+                "name": player.web_name,
+                "team": player.team_short,
+                "fixture": label,
+                "xpts": round(score(player), 2),
+                "clean_sheet": cs,
+            }
+        )
+    return rows
+
+
 def fill_chip_values(
     weeks: list[dict[str, Any]],
     squad: list[PlayerView],
+    fixtures: list[dict] | None = None,
+    teams: dict[int, dict] | None = None,
 ) -> None:
     """BB is bench xP. TC is the extra captain multiple. FH is XI points lost to blanks."""
+    fixtures = fixtures or []
+    teams = teams or {}
     for index, week in enumerate(weeks):
         if not week["scheduled"]:
             continue
@@ -87,6 +134,7 @@ def fill_chip_values(
             "triple_captain": round(captain, 2),
             "free_hit": round(free_hit, 2),
         }
+        week["bench"] = _bench_breakdown(bench, int(week["gameweek"]), fixtures, teams, score)
 
 
 def sets_available(chips: ChipState, gameweek: int, cfg: SeasonConfig) -> dict[str, dict[str, bool]]:
@@ -191,11 +239,15 @@ def plan_chips(
     chips: ChipState,
     horizon: int = 8,
     cfg: SeasonConfig | None = None,
+    teams: dict[int, dict] | None = None,
+    players: list[PlayerView] | None = None,
 ) -> dict[str, Any]:
     cfg = cfg or get_config()
     horizon = max(1, min(8, horizon))
     weeks = scan_fixture_weeks(fixtures, team_ids, next_event, horizon, cfg.total_gameweeks)
-    fill_chip_values(weeks, squad)
+    if teams and players:
+        teams = attach_goal_rates(players, teams)
+    fill_chip_values(weeks, squad, fixtures, teams)
     availability = sets_available(chips, next_event, cfg)
     blocked = set(chips.free_hit_blocked_gws or [])
     plays = assign_plays(weeks, availability, cfg, blocked)
@@ -215,6 +267,9 @@ def plan_chips(
         )
     doubles = [w["gameweek"] for w in weeks if w["doubles"] >= 4]
     blanks = [w["gameweek"] for w in weeks if w["blanks"] >= 6]
+    near_tie = bench_boost_near_tie(weeks)
+    if near_tie:
+        warnings.append(near_tie["note"])
     return {
         "ok": True,
         "schema_version": 1,
@@ -224,6 +279,36 @@ def plan_chips(
         "blank_gameweeks": blanks,
         "double_gameweeks": doubles,
         "warnings": warnings,
+        "bench_boost_near_tie": near_tie,
+    }
+
+
+def bench_boost_near_tie(weeks: list[dict[str, Any]], gap: float = 2.0) -> dict[str, Any] | None:
+    """Flag Bench Boost when the top two weeks are within `gap` expected points."""
+    ranked = [
+        week for week in weeks
+        if week.get("scheduled") and float(week.get("values", {}).get("bench_boost") or 0.0) > 0
+    ]
+    ranked.sort(key=lambda week: (-float(week["values"]["bench_boost"]), week["gameweek"]))
+    if len(ranked) < 2:
+        return None
+    best, second = ranked[0], ranked[1]
+    delta = float(best["values"]["bench_boost"]) - float(second["values"]["bench_boost"])
+    if delta > gap:
+        return None
+    return {
+        "weeks": [best["gameweek"], second["gameweek"]],
+        "gap": round(delta, 2),
+        "note": (
+            f"Bench Boost is a near-tie: GW{best['gameweek']} "
+            f"{best['values']['bench_boost']:.1f} vs GW{second['gameweek']} "
+            f"{second['values']['bench_boost']:.1f} (gap {delta:.1f}). "
+            "Compare the bench fixtures and clean-sheet chances before choosing."
+        ),
+        "breakdown": {
+            str(best["gameweek"]): best.get("bench") or [],
+            str(second["gameweek"]): second.get("bench") or [],
+        },
     }
 
 
@@ -248,6 +333,18 @@ def format_plan(plan: dict[str, Any]) -> str:
             )
     else:
         lines.append("No chip stands out in this window.")
+    tie = plan.get("bench_boost_near_tie")
+    if tie:
+        lines.append(tie["note"])
+        for gameweek in tie["weeks"]:
+            rows = tie["breakdown"].get(str(gameweek)) or []
+            bits = []
+            for row in rows:
+                cs = "" if row.get("clean_sheet") is None else f", CS {row['clean_sheet']:.0%}"
+                bits.append(f"{row['name']} {row['fixture']} {row['xpts']:.1f}{cs}")
+            lines.append(f"GW{gameweek} bench: " + "; ".join(bits))
     for warning in plan["warnings"]:
+        if tie and warning == tie["note"]:
+            continue
         lines.append(warning)
     return "\n".join(lines)

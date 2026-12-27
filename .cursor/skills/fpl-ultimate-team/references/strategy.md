@@ -16,6 +16,7 @@ Use these after the optimizer returns a legal squad. Do not break squad, club, o
 - “Unknown return” and a 0% flag are not transfer targets. “Expected back” only scores gameweeks after that date.
 - Price projections are a tie-break (buy before a rise, don’t chase a fall). They are not points.
 - If attack/defence strengths are 0, the tool says so and uses official difficulty plus team xG. An easy fixture must outscore a hard one.
+- Goalkeeper and defender clean sheets and goals-conceded penalties come from a Poisson on opponent expected goals (team xG/xGC, home and away). A busy keeper's save points should not beat a clearly stronger home clean-sheet fixture. A single missed match does not turn a fit regular starter into a rotation risk.
 
 ## Profiles
 
@@ -27,7 +28,7 @@ Use these after the optimizer returns a legal squad. Do not break squad, club, o
 
 Read `chips` output. In general:
 
-- Bench Boost when the bench has fixtures, often on a double or just after a Wildcard
+- Bench Boost when the bench has fixtures, often on a double or just after a Wildcard. If the top two Bench Boost weeks are within 2.0 xPts, the `chips` output calls it a near-tie and lists each bench player's fixture and clean-sheet chance. Do not treat the slightly higher week as a clear winner.
 - Free Hit for a blank or a one-week double, never the first gameweek, and not on both sides of the half-time deadline
 - Triple Captain on the best captain gameweek (home, weak opponent, or a double), not automatically this week
 - Wildcard when the 15 is structurally wrong. Play it inside the current half, before the deadline, not “in gameweeks 4–6” as a rule

@@ -119,6 +119,11 @@ def start_rate(player: PlayerView) -> float:
         chance = min(1.0, 0.7 * rate + 0.3 * share)
         if player.starts <= 2 and games >= 8:
             chance = min(chance, rate + 0.05)
+        # A fit regular who has missed at most one team game is not a rotation
+        # risk. One absence (rest, knock, suspension already served) is normal.
+        missed = games - player.starts
+        if player.starts >= 8 and missed <= 1 and rate >= 0.85:
+            chance = max(chance, 0.94)
         return max(0.02, min(0.98, chance))
 
     if player.starts >= 2 or player.minutes >= 135:
@@ -266,6 +271,83 @@ def _fixture_attack_mult(
     # Clamp the strength ratio first, then let FDR move it. A single cap on the
     # product was pinning every elite attacker to the same number.
     return _clamp_mult(base * fdr_mult, 0.55, 1.70)
+
+
+LEAGUE_GOALS = 1.35
+HOME_CONCEDE = 0.90
+AWAY_CONCEDE = 1.10
+
+
+def attach_goal_rates(players: list[PlayerView], teams: dict[int, dict]) -> dict[int, dict]:
+    """Team goals for and against per game, from player xG and goalkeeper xGC."""
+    out = {tid: dict(team) for tid, team in teams.items()}
+    by_team: dict[int, list[PlayerView]] = defaultdict(list)
+    for player in players:
+        by_team[player.team_id].append(player)
+    for tid, group in by_team.items():
+        games = max((int(p.team_matches or 0) for p in group), default=0)
+        if games < 3:
+            most = max((p.minutes for p in group), default=0)
+            games = max(int(most / 90), 1)
+        xg = sum(p.xg for p in group)
+        gks = [p for p in group if p.element_type == 1 and p.xgc > 0]
+        xgc = sum(p.xgc for p in gks) if gks else sum(p.xgc for p in group if p.element_type == 2)
+        team = out.setdefault(tid, {})
+        if xg > 0:
+            team["_xg_for"] = xg / games
+        if xgc > 0:
+            team["_xg_against"] = xgc / games
+    return out
+
+
+def _team_rate(team: dict | None, key: str) -> float | None:
+    if not team:
+        return None
+    raw = team.get(key)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def opponent_expected_goals(
+    player_team: dict | None,
+    opp_team: dict | None,
+    home: bool,
+    fixture: dict | None = None,
+) -> float:
+    """Opponent goals this fixture. Poisson lambda from team xG/xGC, else FDR."""
+    own_xgc = _team_rate(player_team, "_xg_against")
+    opp_xg = _team_rate(opp_team, "_xg_for")
+    venue = HOME_CONCEDE if home else AWAY_CONCEDE
+    if own_xgc is not None and opp_xg is not None:
+        lam = LEAGUE_GOALS * (opp_xg / LEAGUE_GOALS) * (own_xgc / LEAGUE_GOALS) * venue
+    else:
+        fdr = _fdr(fixture, home) or 3
+        lam = LEAGUE_GOALS * (1.0 + 0.16 * (fdr - 3)) * venue
+    return max(0.35, min(3.2, lam))
+
+
+def clean_sheet_probability(
+    player_team: dict | None,
+    opp_team: dict | None,
+    home: bool,
+    fixture: dict | None = None,
+) -> float:
+    """P(opponent scores 0), from a Poisson on opponent expected goals."""
+    return math.exp(-opponent_expected_goals(player_team, opp_team, home, fixture))
+
+
+def expected_concede_penalty(lam: float) -> float:
+    """Expected FPL deduction: −1 for every two goals conceded."""
+    total = 0.0
+    term = math.exp(-lam)
+    for goals in range(0, 12):
+        if goals:
+            term *= lam / goals
+        total += (goals // 2) * term
+    return total
 
 
 def _fixture_cs_mult(
@@ -429,21 +511,23 @@ def expected_points_for_fixture(
 
     xg90 = _rate90(player, "xg90", "xg", PRIOR_XG90[pos])
     xa90 = _rate90(player, "xa90", "xa", PRIOR_XA90[pos])
-    xgc90 = _rate90(player, "xgc90", "xgc", PRIOR_XGC90[pos])
     defcon90 = _rate90(player, "defcon90", "defensive_contribution", PRIOR_DEFCON90[pos])
     saves90 = _rate90(player, "saves90", "saves", 2.5 if pos == 1 else 0.0)
 
     att_mult = _fixture_attack_mult(player_team, opp_team, home, fixture)
-    cs_mult = _fixture_cs_mult(player_team, opp_team, home, fixture)
+    lam = opponent_expected_goals(player_team, opp_team, home, fixture)
 
     minutes_pts = 1.7 * p_play
     goal_pts = xg90 * p_play * goal_pts_map[pos] * att_mult
     assist_pts = xa90 * p_play * 3.0 * att_mult
-    cs_p = max(0.05, min(0.55, 0.42 * cs_mult - 0.10 * xgc90))
+    # Clean sheets and goals conceded follow the fixture, not a flat season rate.
+    # Save points stay on the keeper's own rate: scaling them up for a hard
+    # fixture is what let a busy underdog keeper outrank a home clean-sheet favourite.
+    cs_p = clean_sheet_probability(player_team, opp_team, home, fixture)
     cs_pts = cs_p * p_play * cs_pts_map[pos]
     concede_pts = 0.0
     if pos in (1, 2):
-        concede_pts = -0.5 * xgc90 * p_play
+        concede_pts = -expected_concede_penalty(lam) * p_play
     defcon_pts = 0.0
     if cfg.defcon_enabled and pos != 1 and pos in cfg.defcon_threshold:
         def_thresh = cfg.defcon_threshold[pos]
@@ -508,6 +592,7 @@ def score_players(
     else:
         for player in players:
             player.team_matches = team_matches_played(fixtures, player.team_id, next_event)
+    teams = attach_goal_rates(players, teams)
 
     by_team: dict[int, list[dict]] = defaultdict(list)
     team_ids = {p.team_id for p in players}

@@ -48,7 +48,7 @@ Pass `--free-transfers`, `--bank`, `--hits`, and `--chips` when you confirmed th
 
 Free Hit is solved for **one** gameweek. Wildcard uses a longer horizon (at least 6). That command rewrites `fpl-team-creator/reports/latest.html`. Add `--save-report` only if the user asked to keep a copy.
 
-6. **Chips.** Run the planner and use it. It scans the next gameweeks for blanks and doubles, compares Bench Boost, Triple Captain, Free Hit and Wildcard, keeps first-half chips inside the first-half deadline, and will not play Free Hit on both sides of that deadline.
+6. **Chips.** Run the planner and use it. It scans the next gameweeks for blanks and doubles, compares Bench Boost, Triple Captain, Free Hit and Wildcard, keeps first-half chips inside the first-half deadline, and will not play Free Hit on both sides of that deadline. If the top two Bench Boost weeks are within 2.0 xPts, say it is a near-tie and mention both benches' fixtures and clean-sheet chances.
 
 ```text
 python .cursor/skills/fpl-ultimate-team/scripts/run_cli.py chips --squad examples/squad.working.json --horizon 8

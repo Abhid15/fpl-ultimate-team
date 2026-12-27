@@ -260,7 +260,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             squad_state = _apply_squad_flags(entry_squad(args.team_id, client)[0], args)
         else:
             squad_state = _apply_squad_flags(_load_squad(args.squad), args)
-        _catalog, gw, _, _, fixtures, teams, _ = load_catalog(
+        catalog, gw, _, _, fixtures, teams, _ = load_catalog(
             client, horizon, "balanced", use_overlay=False
         )
         current, unmatched = resolve_current(squad_state, catalog)
@@ -277,6 +277,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             next_event=gw,
             chips=squad_state.chips,
             horizon=horizon,
+            teams=teams,
+            players=catalog,
         )
         if args.json:
             print(json.dumps(plan, indent=2))
